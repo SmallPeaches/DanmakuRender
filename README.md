@@ -34,6 +34,7 @@
 ### 面向使用者
 - [安装文档](docs/installation.md) —— 环境准备与安装步骤
 - [使用文档](docs/usage.md) —— 配置项与各项功能的使用说明
+- [B站 fmp4 原画探测](docs/bilibili_fmp4_origin.md) —— 绕过强制二压、拿到真原画的原理与开关
 - [更新说明](docs/CHANGELOG.md) —— 每个版本改了什么、升级注意事项
 
 ### 面向开发者
