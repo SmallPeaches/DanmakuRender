@@ -218,6 +218,25 @@ class TestPickStream(DMRTestCase):
         ]
         self.assertIn('suffix=origin', api._pick_stream(urls)['stream_url'])
 
+    def test_prefers_flv_for_avc_origin(self):
+        api = make_api()
+        urls = [
+            {'stream_url': 'https://a/live_1.flv?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'flv-avc'},
+            {'stream_url': 'https://b/live_1/index.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'fmp4-avc'},
+            {'stream_url': 'https://c/live_1.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'ts-avc'},
+        ]
+        for _ in range(5):
+            self.assertIn('.flv', api._pick_stream(urls)['stream_url'])
+
+    def test_prefers_fmp4_for_hevc_origin(self):
+        api = make_api()
+        urls = [
+            {'stream_url': 'https://a/live_1.flv?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'flv-hevc'},
+            {'stream_url': 'https://b/live_1/index.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'fmp4-hevc'},
+        ]
+        for _ in range(5):
+            self.assertIn('index.m3u8', api._pick_stream(urls)['stream_url'])
+
     def test_prefers_pro_over_bluray(self):
         api = make_api()
         urls = [

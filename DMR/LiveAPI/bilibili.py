@@ -348,18 +348,38 @@ class bilibili(BaseAPI):
         return real_urls
 
     def _pick_stream(self, urls: list, prefer_origin: bool = True) -> dict:
-        """同档位内选流；需要原画时优先 probed 真原画，其次 origin、pro*。"""
+        """同档位内选流；需要原画时优先 probed 真原画，其次 origin、pro*。
+
+        同一档位里按容器格式做确定性选择（沿用旧版规则）：
+        - AVC 优先 FLV：FLV 是单条长连接，不会像 HLS 那样因为丢分片而丢帧；
+        - HEVC/AV1 只能用 fmp4：B站 只有 HLS 提供这两种编码的原画。
+        随机选格式会让 AVC 流有一定概率录成 HLS，网络抖动时缺分片，
+        录出来的文件会变成 VFR（少帧），在剪辑软件里表现为音画越放越不同步。
+        """
         if not prefer_origin:
             return random.choice(urls)
+
         origins = [u for u in urls if self._suffix_of(u) == 'origin']
         if origins:
             # 探测到的 fmp4 原画没有 expires，不会 60 分钟断流，优先用它
             probed = [u for u in origins if u.get('probed')]
-            return random.choice(probed or origins)
-        pros = [u for u in urls if self._suffix_of(u).startswith('pro')]
-        if pros:
-            return random.choice(pros)
-        return random.choice(urls)
+            if probed:
+                return random.choice(probed)
+            pool = origins
+        else:
+            pros = [u for u in urls if self._suffix_of(u).startswith('pro')]
+            pool = pros or urls
+
+        def stream_type_of(url_info):
+            return url_info.get('stream_type') or ''
+
+        if any('avc' not in stream_type_of(u) for u in pool):
+            # HEVC/AV1：B站 只在 fmp4(HLS) 里提供原画
+            cands = [u for u in pool if 'fmp4' in stream_type_of(u)] or pool
+        else:
+            # AVC：优先 FLV（单连接、不丢分片），没有再退回 fmp4/ts
+            cands = [u for u in pool if stream_type_of(u).startswith('flv')] or pool
+        return random.choice(cands)
 
     def get_stream_url(self,
                        stream_cdn=None, 

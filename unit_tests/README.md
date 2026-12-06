@@ -56,14 +56,14 @@ unit_tests/
 ├── test_ffmpeg_hls_window.py  HLS 行记录与 15 秒存活判定（F8）            (13)
 ├── test_douyu_cookies.py 斗鱼取流 cookies（解析/仅取流携带/登录态取流分支）(23)
 ├── test_biliwebapi_cookies.py 上传前重新读取 B 站 cookies（每次上传刷新）  (9)
-├── test_bilibili_fmp4_origin.py  B站 fmp4 原画探测（后缀/校验/优先策略）  (30)
+├── test_bilibili_fmp4_origin.py  B站 fmp4 原画探测（后缀/校验/优先策略/格式）  (32)
 ├── test_stream_downloader_onair.py  Onair 三态处理与引擎/空流兼容          (5)
 └── _mem_flood_child.py   子进程辅助脚本（非测试用例，仅供上面那个文件调用）
 ```
 
 测试文件命名跟随被测模块：`DMR/state/reconciler.py` → `test_state_reconciler.py`。
 
-合计 **467 个用例**，约 33 秒跑完。
+合计 **486 个用例**，约 33 秒跑完。
 
 ## 设计约定
 
