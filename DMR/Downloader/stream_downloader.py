@@ -328,6 +328,11 @@ class StreamDownloadTask():
         os.makedirs(self.output_dir,exist_ok=True)
         
         stream_url = self.liveapi.GetStreamURL(**self.stream_option)
+        if not stream_url:
+            # LiveAPI.GetStreamURL 会吞掉异常返回 None；不在这里拦住的话，
+            # 后面 re.search()/ffprobe 会抛 "expected string or bytes-like object" 之类的怪错，
+            # 排查时看不出真正原因（直播间未开播 / 接口风控 / 暂时无可用流）。
+            raise RuntimeError(f'{self.taskname}: 获取直播流失败（接口未返回可用流，稍后重试）.')
         stream_request_header = self.liveapi.GetStreamHeader()
         width, height = FFprobe.get_resolution(stream_url, stream_request_header)
         # 斗鱼和虎牙的直播地址只能用一次，所以要重新获取
@@ -449,13 +454,21 @@ class StreamDownloadTask():
         
         self.sess_id = uuid(8)
         self.segment_id = 1
-        if not self.liveapi.Onair():
+        onair = self.liveapi.Onair()
+        if onair is False:
             self._pipeSend('liveend', '直播已结束', )
             live_end = True
             time.sleep(start_check_interval)
 
         while self.loop:
-            if not self.liveapi.Onair():
+            onair = self.liveapi.Onair()
+            if onair is None:
+                # 接口异常 / 网络问题时无法判断是否在播，不能当成“已下播”：
+                # 否则一次网络抖动就可能被算进 stop_waited，误判直播结束、停止录制。
+                self.logger.debug('获取直播状态失败（接口异常），稍后重试.')
+                time.sleep(stop_check_interval)
+                continue
+            if onair is False:
                 restart_cnt = 0
                 if live_end:
                     time.sleep(start_check_interval)
@@ -483,7 +496,9 @@ class StreamDownloadTask():
                 self.stop()
                 exit(0)
             except Exception as e:
-                if self.liveapi.Onair():
+                if self.liveapi.Onair() is not False:
+                    # True（在播）或 None（接口异常、无法判断）都按“继续重试”处理；
+                    # 只有明确 False 才认为主播已下播，交给外层下播等待逻辑。
                     self.logger.exception(e)
                     self.stop_once()
                     self._pipeSend('liveerror', f'录制过程出错:{e}', dtype='Exception', data=e)

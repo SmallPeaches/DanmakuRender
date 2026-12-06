@@ -240,9 +240,17 @@ class bilibili(BaseAPI):
             'panorama': 1
         }
         resp = self.sess.get(f_url, params=params, headers=self.header, cookies=watch_cookies, timeout=5).json()
+        if resp.get('code') != 0:
+            raise RuntimeError(f'bilibili {self.rid} 直播流获取失败: '
+                               f'code={resp.get("code")} message={resp.get("message")}')
+        playurl_info = (resp.get('data') or {}).get('playurl_info')
+        if not playurl_info:
+            # 未开播 / 轮播 / 特殊房间 / 接口风控时都会是 null，这里给出明确原因，
+            # 避免抛 "'NoneType' object is not subscriptable" 这种难以排查的报错
+            raise RuntimeError(f'bilibili {self.rid} 直播间未开播或暂无可用直播流')
         real_urls = []
         try:
-            stream = resp['data']['playurl_info']['playurl']['stream']
+            stream = playurl_info['playurl']['stream']
             for protocol_info in stream:
                 for format_info in protocol_info['format']:
                     format_name = format_info['format_name']

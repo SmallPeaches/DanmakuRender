@@ -207,5 +207,45 @@ class TestGetStreamUrl(DMRTestCase):
                          'https://cdn/live_a_1_2_bluray.flv?qn=1&suffix=bluray')
 
 
+class FakeJsonSession:
+    """只返回一个固定 JSON 的假 session，用于测 get_stream_urls 的异常分支。"""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def get(self, url, **kwargs):
+        payload = self.payload
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return payload
+
+        return _Resp()
+
+
+class TestStreamUrlErrors(DMRTestCase):
+    def _api(self, payload):
+        api = bilibili.__new__(bilibili)
+        api.rid = 3770753
+        api.header = {}
+        api.sess = FakeJsonSession(payload)
+        api._get_response = lambda: {'code': 0, 'data': {'room_id': 3770753}}
+        return api
+
+    def test_offline_room_raises_clear_error(self):
+        api = self._api({'code': 0, 'message': 'ok', 'data': {'playurl_info': None}})
+        with self.assertRaises(RuntimeError) as ctx:
+            api.get_stream_urls(bili_watch_cookies='None')
+        self.assertIn('未开播', str(ctx.exception))
+
+    def test_api_error_code_raises_clear_error(self):
+        api = self._api({'code': -352, 'message': '风控', 'data': {}})
+        with self.assertRaises(RuntimeError) as ctx:
+            api.get_stream_urls(bili_watch_cookies='None')
+        self.assertIn('-352', str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main()
