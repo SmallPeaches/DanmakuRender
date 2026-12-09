@@ -4,6 +4,7 @@ import os
 import random
 import re
 import time
+from typing import Optional
 
 import requests
 
@@ -19,21 +20,24 @@ logger = logging.getLogger(__name__)
 class bilibili(BaseAPI):
     """B站直播取流。
 
-    B站 对观看人数较多的直播间会开启强制二压：开播几分钟后，取流接口的“原画”
+    B站对观看人数较多的直播间会开启强制二压：开播几分钟后，取流接口的“原画”
     档（qn=10000）只返回 1080P 的蓝光转码流，URL 路径里带 `_bluray` /
     `_prohevc` 等画质后缀。
 
-    这里在正常取流之外，会再探测一次“去掉画质后缀、不带任何参数”的 fmp4 地址：
-    部分 CDN 节点不校验这类地址的签名，拿到的就是真原画，而且地址本身没有
-    `expires`，不会 60 分钟断流。
+    开启 `stream_option.bili_origin_probe`（默认 True）时，在需要原画且用户
+    未指定非 fmp4 流类型的前提下，会额外探测一次“去掉画质后缀、不带参数”
+    的 fmp4 地址：部分 CDN 节点不校验这类地址的签名，拿到的就是真原画，且
+    地址本身没有 `expires`，不会 60 分钟断流。
 
     思路来自 BililiveRecorder issue #796，细节见 docs/bilibili_fmp4_origin.md。
     """
 
-    # 画质后缀：去掉后就是原画路径
-    _QUALITY_SUFFIXES = ('_bluray', '_prohevc', '_proav1', '_av1', '_2500', '_1500', '_4000', '_8000')
-    # 可用环境变量 DMR_BILI_FMP4_BYPASS=0 关闭原画探测
-    _FMP4_BYPASS_ENABLED = os.environ.get('DMR_BILI_FMP4_BYPASS', '1').lower() not in ('0', 'false', 'no', 'off')
+    # 画质后缀（锚定在 /index.m3u8 或 .m3u8 前，避免误伤流名中恰好包含的数字）
+    _QUALITY_SUFFIX_RE = re.compile(
+        r'(?:_bluray|_prohevc|_proav1|_av1|_2500|_1500|_4000|_8000)(?=(?:/index)?\.m3u8$)'
+    )
+    _FMP4_PROBE_LIMIT = 12
+    _FMP4_PROBE_TIMEOUT_SEC = 8
 
     def __init__(self,rid) -> None:
         self.rid = rid
@@ -59,7 +63,7 @@ class bilibili(BaseAPI):
         else:
             return False
         
-    def onair(self) -> bool:
+    def onair(self) -> Optional[bool]:
         resp = self._get_response()
         code = resp['code']
         if code == 0:
@@ -68,6 +72,7 @@ class bilibili(BaseAPI):
                 return True
             else:
                 return False
+        return None
 
     # ---- 通用工具 --------------------------------------------------------
 
@@ -76,13 +81,6 @@ class bilibili(BaseAPI):
         """取 URL query 里的参数，例如 suffix / origin_bitrate。"""
         m = re.search(rf'[?&]{name}=([^&]+)', uri)
         return m.group(1) if m else None
-
-    @staticmethod
-    def _stream_name(url: str) -> str:
-        """从流地址里取出流名（live_xxx_xxx_xxx）。"""
-        path = url.split('?')[0]
-        m = re.search(r'(live_[^/]+?)(?:/index\.m3u8|\.(?:flv|m3u8|ts))$', path)
-        return m.group(1) if m else path.rsplit('/', 1)[-1]
 
     @staticmethod
     def _quality_rank(suffix: str) -> int:
@@ -94,57 +92,82 @@ class bilibili(BaseAPI):
         return 1
 
     def _suffix_of(self, url_info: dict) -> str:
-        """取一流传的档位后缀；去后缀拿到的原画地址没有 query，靠显式字段标记。"""
+        """取流地址的档位后缀；探测到的无 query 原画地址靠显式字段标记。"""
         return self._url_param(url_info.get('stream_url', ''), 'suffix') or url_info.get('suffix') or ''
 
     @staticmethod
-    def _has_fmp4(urls: list) -> bool:
-        return any('fmp4' in (u.get('stream_type') or '') for u in urls)
+    def _normalize_stream_type(stream_type: Optional[str]) -> Optional[str]:
+        """兼容旧配置：hls 在所有 B站实现里都对应 fmp4 分片。"""
+        if stream_type == 'hls':
+            return 'fmp4'
+        return stream_type
 
-    # ---- fmp4 原画探测（BililiveRecorder#796 的思路） ---------------------
-    # 部分 CDN 节点对 fmp4 HLS 不校验 URL 签名：把 base_url 里的画质后缀
-    # （_bluray/_prohevc/_2500/_1500/_4000…）去掉、不带任何 query 访问，
-    # 拿到的就是真原画，而且没有 expires，不会 60 分钟断流。
+    @staticmethod
+    def _match_stream_cdn(stream_cdn: str, target_cdn: Optional[str]) -> bool:
+        if not target_cdn:
+            return True
+        return stream_cdn == target_cdn or re.search(target_cdn, stream_cdn) is not None
+
+    @classmethod
+    def _match_stream_type(cls, stream_type: str, target_type: Optional[str]) -> bool:
+        target_type = cls._normalize_stream_type(target_type)
+        if not target_type:
+            return True
+        return target_type in stream_type
 
     @classmethod
     def _strip_quality_suffix(cls, base_url: str) -> str:
         path = (base_url or '').split('?')[0]
-        for suffix in cls._QUALITY_SUFFIXES:
-            if suffix in path:
-                return path.replace(suffix, '')
-        return ''
+        new_path, count = cls._QUALITY_SUFFIX_RE.subn('', path, count=1)
+        return new_path if count else ''
 
-    def _try_fmp4_origin(self, stream: list):
-        """收集 fmp4 的 CDN 地址，去后缀 + 无参数探测真原画；成功返回一条候选。"""
-        if not self._FMP4_BYPASS_ENABLED:
-            return None
+    # ---- fmp4 原画探测（BililiveRecorder#796 的思路） ---------------------
+
+    def _collect_fmp4_candidates(self,
+                                 stream: list,
+                                 stream_cdn: Optional[str] = None,
+                                 stream_type: Optional[str] = None) -> list:
+        """收集满足用户 CDN / 流类型要求的去后缀 fmp4 候选。"""
         candidates, seen = [], set()
         for proto in stream or []:
             for fmt in proto.get('format', []):
                 if fmt.get('format_name') != 'fmp4':
                     continue
                 for codec in fmt.get('codec', []):
+                    codec_name = codec.get('codec_name')
+                    if not self._match_stream_type(f'fmp4-{codec_name}', stream_type):
+                        continue
                     path = self._strip_quality_suffix(codec.get('base_url') or '')
                     if not path:
                         continue
                     for info in codec.get('url_info', []):
-                        key = (info['host'], path, codec.get('codec_name'))
+                        host = info['host']
+                        cdn = host.split('//', 1)[-1]
+                        if not self._match_stream_cdn(cdn, stream_cdn):
+                            continue
+                        key = (host, path, codec_name)
                         if key in seen:
                             continue
                         seen.add(key)
                         candidates.append(key)
+        return candidates
 
-        deadline = time.time() + 8      # 最多探测 8 秒，失败就走正常取流
-        for host, path, codec in candidates[:12]:
+    def _probe_fmp4_origin(self, candidates: list) -> Optional[dict]:
+        """对去后缀的 fmp4 地址无参数探测真原画，校验播放列表与首个分片。"""
+        deadline = time.time() + self._FMP4_PROBE_TIMEOUT_SEC
+        tried = 0
+        for host, path, codec in candidates[:self._FMP4_PROBE_LIMIT]:
             if time.time() > deadline:
                 break
+            tried += 1
             url = host + path
+            cdn = host.split('//', 1)[-1]
             try:
                 resp = self.sess.get(url, headers=self.header, timeout=(3, 5))
                 text = resp.text or ''
                 if resp.status_code != 200 or not text.startswith('#EXTM3U'):
                     continue
-                segs = re.findall(r'^([0-9A-Za-z_\-]+\.(?:m4s|ts))$', text, re.M)
+                segs = re.findall(r'^([0-9A-Za-z_\-]+\.(?:m4s|ts))\r?$', text, re.M)
                 if not segs:
                     continue
                 # 再校验首个分片可下载，避免拿到空壳/无效播放列表
@@ -156,23 +179,34 @@ class bilibili(BaseAPI):
                 if not ok:
                     continue
                 logger.info(f'Bilibili {self.rid}: fmp4 原画探测成功 '
-                            f'{host.split("//")[1]} {codec} -> {path.split("/")[-2:]}')
+                            f'{cdn} {codec} -> {path.split("/")[-2:]}')
                 return {
                     'quality': 10000,
-                    'stream_cdn': host.split('//')[1],
+                    'stream_cdn': cdn,
                     'stream_type': f'fmp4-{codec}',
                     'stream_url': url,
                     'accept_qn': [10000],
                     'width': None,
                     'height': None,
                     'suffix': 'origin',
-                    'bypass': True,
+                    'probed': True,
                 }
             except Exception as e:
                 logger.debug(f'Bilibili {self.rid}: fmp4 原画探测 {host} 失败: {e}')
 
-        logger.debug(f'Bilibili {self.rid}: fmp4 原画探测未命中（尝试 {min(len(candidates), 12)} 个地址）')
+        logger.debug(f'Bilibili {self.rid}: fmp4 原画探测未命中（尝试 {tried} 个地址）')
         return None
+
+    def _has_matching_origin(self,
+                             urls: list,
+                             stream_cdn: Optional[str] = None,
+                             stream_type: Optional[str] = None) -> bool:
+        return any(
+            self._suffix_of(u) == 'origin'
+            and self._match_stream_cdn(u.get('stream_cdn', ''), stream_cdn)
+            and self._match_stream_type(u.get('stream_type', ''), stream_type)
+            for u in urls
+        )
 
     # ---- 档位展示 --------------------------------------------------------
 
@@ -207,7 +241,11 @@ class bilibili(BaseAPI):
 
     def get_stream_urls(self,
                         bili_watch_cookies=None,
-                        **kwargs) -> dict:
+                        bili_origin_probe: bool = True,
+                        stream_cdn: Optional[str] = None,
+                        stream_type: Optional[str] = None,
+                        quality: Optional[int] = None,
+                        **kwargs) -> list:
         bili_watch_cookies = bili_watch_cookies or '.login_info/.bili_watch_cookies.json'
         watch_cookies = {}
         if bili_watch_cookies.lower() != 'none':
@@ -264,7 +302,7 @@ class bilibili(BaseAPI):
                             url = host + base_url + extra
                             real_urls.append({
                                 'quality': http_info['current_qn'],
-                                'stream_cdn': host.split('//')[1],
+                                'stream_cdn': host.split('//', 1)[-1],
                                 'stream_type': f'{format_name}-{codec_name}',
                                 'stream_url': url,
                                 'accept_qn': list(http_info.get('accept_qn') or []),
@@ -274,21 +312,34 @@ class bilibili(BaseAPI):
         except Exception as e:
             raise RuntimeError(f'bilibili {self.rid} 直播流获取错误: {e}')
 
-        # 尝试用 fmp4 去后缀的方式拿真原画（部分 CDN 节点不校验签名，且地址无 expires）
-        bypass = self._try_fmp4_origin(stream)
-        if bypass:
-            real_urls.append(bypass)
-        elif self._has_fmp4(real_urls):
-            # 第一次没命中就再取一次接口，换一批 CDN 节点（host 是轮换的）
-            try:
-                resp = self.sess.get(f_url, params=params, headers=self.header,
-                                     cookies=watch_cookies, timeout=5).json()
-                stream = resp['data']['playurl_info']['playurl']['stream']
-                bypass = self._try_fmp4_origin(stream)
-                if bypass:
-                    real_urls.append(bypass)
-            except Exception as e:
-                logger.debug(f'Bilibili {self.rid}: 二次 fmp4 原画探测失败: {e}')
+        if not real_urls:
+            raise RuntimeError(f'bilibili {self.rid} 直播间未开播或暂无可用直播流')
+
+        # 仅在开启探测且用户需要原画（未指定低画质、且未指定非 fmp4 流类型）时探测真原画
+        wants_origin = quality in (None, 10000)
+        if bili_origin_probe and wants_origin:
+            candidates = self._collect_fmp4_candidates(
+                stream, stream_cdn=stream_cdn, stream_type=stream_type)
+            if candidates:
+                probed = self._probe_fmp4_origin(candidates)
+                if probed:
+                    real_urls.append(probed)
+                elif not self._has_matching_origin(
+                        real_urls, stream_cdn=stream_cdn, stream_type=stream_type):
+                    # 第一次没命中且尚无匹配的真原画时，再取一次接口换一批 CDN 节点重试
+                    try:
+                        resp = self.sess.get(f_url, params=params, headers=self.header,
+                                             cookies=watch_cookies, timeout=5).json()
+                        retry_info = (resp.get('data') or {}).get('playurl_info') or {}
+                        retry_stream = (retry_info.get('playurl') or {}).get('stream') or []
+                        retry_candidates = self._collect_fmp4_candidates(
+                            retry_stream, stream_cdn=stream_cdn, stream_type=stream_type)
+                        if retry_candidates:
+                            probed = self._probe_fmp4_origin(retry_candidates)
+                            if probed:
+                                real_urls.append(probed)
+                    except Exception as e:
+                        logger.debug(f'Bilibili {self.rid}: 二次 fmp4 原画探测失败: {e}')
 
         if max(real_urls, key=lambda x: x['quality'])['quality'] < 10000:
             logger.warning('未登录B站账号，无法录制原画，将录制最低画质直播.')
@@ -296,13 +347,15 @@ class bilibili(BaseAPI):
         logger.debug(self._format_stream_table(real_urls))
         return real_urls
 
-    def _pick_stream(self, urls: list) -> dict:
-        """同档位里优先真原画（suffix=origin），其次该编码下的原画（prohevc/proav1）。"""
+    def _pick_stream(self, urls: list, prefer_origin: bool = True) -> dict:
+        """同档位内选流；需要原画时优先 probed 真原画，其次 origin、pro*。"""
+        if not prefer_origin:
+            return random.choice(urls)
         origins = [u for u in urls if self._suffix_of(u) == 'origin']
         if origins:
-            # 去后缀探测到的 fmp4 原画没有 expires，不会 60 分钟断流，优先用它
-            bypass = [u for u in origins if u.get('bypass')]
-            return random.choice(bypass or origins)
+            # 探测到的 fmp4 原画没有 expires，不会 60 分钟断流，优先用它
+            probed = [u for u in origins if u.get('probed')]
+            return random.choice(probed or origins)
         pros = [u for u in urls if self._suffix_of(u).startswith('pro')]
         if pros:
             return random.choice(pros)
@@ -313,34 +366,30 @@ class bilibili(BaseAPI):
                        stream_type=None,
                        quality=None,
                        **kwargs) -> str:
-        avail_urls = self.get_stream_urls(**kwargs)
+        avail_urls = self.get_stream_urls(
+            stream_cdn=stream_cdn,
+            stream_type=stream_type,
+            quality=quality,
+            **kwargs,
+        )
 
-        # 先按用户要求筛掉不符合的流，再做画质选择。
-        #
-        # 注意：这里必须先过滤再选画质，否则"指定流类型"会被静默忽略 ——
-        # 原实现虽然算了 selected_urls，但随后又被一行"只按 quality 选"的赋值
-        # 整个覆盖，导致无论传什么 stream_type（hls/fmp4/ts-avc…）都会走到
-        # ``random.choice(avail_urls)``，随机返回任意一路（通常是 flv）。
-        if stream_type == 'hls':
-            # 兼容旧配置：hls 在所有 B站实现里都对应 fmp4 分片
-            stream_type = 'fmp4'
-
+        # 先按用户要求筛掉不符合的流，再做画质选择（用户配置优先，无论是否为原画）。
         filtered_urls = avail_urls
         if stream_cdn:
             filtered_urls = [
                 url_info for url_info in filtered_urls
-                if url_info['stream_cdn'] == stream_cdn
-                or re.search(stream_cdn, url_info['stream_cdn']) is not None
+                if self._match_stream_cdn(url_info['stream_cdn'], stream_cdn)
             ]
         if stream_type:
             filtered_urls = [
                 url_info for url_info in filtered_urls
-                if stream_type in url_info['stream_type']
+                if self._match_stream_type(url_info['stream_type'], stream_type)
             ]
 
+        wants_origin = quality in (None, 10000)
         if not filtered_urls:
             logger.warning(f'Bilibili{self.rid}没有满足 {stream_cdn},{stream_type},{quality} 的流，将使用默认选项.')
-            return self._pick_stream(avail_urls)['stream_url']
+            return self._pick_stream(avail_urls, prefer_origin=wants_origin)['stream_url']
 
         if quality:
             selected_quality = quality
@@ -356,14 +405,15 @@ class bilibili(BaseAPI):
             selected = [url_info for url_info in filtered_urls
                         if url_info['quality'] == best_quality]
 
-        picked = self._pick_stream(selected)
+        picked = self._pick_stream(selected, prefer_origin=wants_origin)
 
-        suffix = self._suffix_of(picked) or '-'
-        if self._quality_rank(suffix) < 2:
-            logger.warning(
-                f'Bilibili {self.rid} 未取到原画（suffix={suffix}），可能是开播窗口已过'
-                f'（B站 二压）或账号无原画权限。当前可用档位:\n'
-                f'{self._format_stream_table(avail_urls)}')
+        if wants_origin:
+            suffix = self._suffix_of(picked) or '-'
+            if self._quality_rank(suffix) < 2:
+                logger.warning(
+                    f'Bilibili {self.rid} 未取到原画（suffix={suffix}），可能是开播窗口已过'
+                    f'（B站 二压）或账号无原画权限。当前可用档位:\n'
+                    f'{self._format_stream_table(avail_urls)}')
         return picked['stream_url']
 
     def get_info(self) -> tuple:

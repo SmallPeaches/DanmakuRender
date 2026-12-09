@@ -127,11 +127,8 @@ render_args:
 如果更新release版可以直接运行`update.py`，更新测试版可以下载安装包直接覆盖原文件，或者直接重新安装（Python环境不用重新安装，只用程序代码和tools内的文件即可）。     
 
 9. B站强制原画功能出现问题？      
-B站现在对一些观看人数较多的主播开启了强制二压的功能，隐藏了原画直播流。这些直播间网页端的原画实际上是蓝光画质，表现为流链接里含有`bluray`或者`prohevc`等字样，或者视频统计信息的encoder字段中有`hevc_n`或者`h264_n`，而不是只有`libobs xxx`。默认情况下录制会程序会自动绕过这个限制录制原画直播流（`stream_cdn,stream_type`设置为空，`engine`设置为`auto`）。       
-**但是此功能不一定生效，并且录制可能出现延迟（约10-20s），如果出现问题请关闭强制原画功能（设置engine不为auto即可）。**
-
-10. 开播一段时间后只能录到 1080P？      
-B站 会对部分直播间开启强制二压：开播几分钟后，“原画”档（qn=10000）只会返回 1080P 的蓝光转码流，网页端刷新也一样，且这条限制也会作用到取流接口上。本程序会对 fmp4 流做一次“去掉画质后缀、不带参数”的探测，部分 CDN 节点可以直接拿到真原画（这类地址没有 expires，也不会 60 分钟断流）。原理、开关（环境变量 `DMR_BILI_FMP4_BYPASS=0` 可关闭）和限制见 [B站 fmp4 原画探测](bilibili_fmp4_origin.md)。
+B站现在对一些观看人数较多的主播开启了强制二压的功能，隐藏了原画直播流。这些直播间网页端的原画实际上是蓝光画质，表现为流链接里含有`bluray`或者`prohevc`等字样。默认情况下程序会在取流时通过 `stream_option.bili_origin_probe` 对 fmp4 流探测“去掉画质后缀、不带参数”的地址，部分 CDN 节点可直接拿到真原画且没有 `expires` 限制（不会 60 分钟断流）；当配置了 `stream_cdn`、`stream_type` 或非原画 `quality` 时，仍会优先满足你的流配置。       
+**此功能不一定对所有 CDN 节点生效，探测失败会自动回退到接口返回的流；如需关闭，请在 `stream_option` 中设置 `bili_origin_probe: False`。**
 
 
 ## 完全使用说明     
@@ -354,6 +351,9 @@ download_args:
       # B站观看cookies，用于获取直播流，如果不填写则使用登录B站上传视频的cookies
       # 如果希望不登录录制最低画质，请设置为'None'
       bili_watch_cookies: .login_info/bili_watch_cookies.json
+      # B站是否启用 fmp4 原画探测（尝试去掉画质后缀直接获取真原画，且无 expires 限制）
+      # 仅在未指定非 fmp4 流类型且需要原画时生效；如不需要可设为 False
+      bili_origin_probe: True
       # 斗鱼观看cookies，用于以登录态获取长期原画流（流地址中 expire=0，不会中途失效）
       # 注意：cookies **只用于取流请求**，开播判断/房间信息（betard）始终是匿名的
       # 支持三种格式：cookies 字符串（'dy_did=xxx; acf_did=xxx; ...'）、cookies 字典的 json 文件、浏览器导出的 cookies 文本文件

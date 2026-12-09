@@ -328,11 +328,6 @@ class StreamDownloadTask():
         os.makedirs(self.output_dir,exist_ok=True)
         
         stream_url = self.liveapi.GetStreamURL(**self.stream_option)
-        if not stream_url:
-            # LiveAPI.GetStreamURL 会吞掉异常返回 None；不在这里拦住的话，
-            # 后面 re.search()/ffprobe 会抛 "expected string or bytes-like object" 之类的怪错，
-            # 排查时看不出真正原因（直播间未开播 / 接口风控 / 暂时无可用流）。
-            raise RuntimeError(f'{self.taskname}: 获取直播流失败（接口未返回可用流，稍后重试）.')
         stream_request_header = self.liveapi.GetStreamHeader()
         width, height = FFprobe.get_resolution(stream_url, stream_request_header)
         # 斗鱼和虎牙的直播地址只能用一次，所以要重新获取
