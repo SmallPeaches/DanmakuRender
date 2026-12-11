@@ -105,19 +105,24 @@ class DmRender(BaseRender):
         ffmpeg_args = [self.ffmpeg, '-y']
         ffmpeg_args += self.hwaccel_args
 
+        # 统一输出尺寸。B站 同一路直播流在二压前后可能切换分辨率
+        # （例如 2560x1440 -> 1920x1080），录出来的文件前后帧尺寸不一致；
+        # libass（subtitles 滤镜）遇到输入尺寸变化会触发 imgutils 断言，
+        # 直接导致渲染失败。这里在弹幕滤镜之前先把画面规整到固定尺寸，
+        # 保证 libass 始终收到同尺寸的帧。
+        src_w, src_h = FFprobe.get_resolution(video)
+        if not (src_w and src_h):
+            self.logger.warning(f'获取视频 {video} 分辨率失败, 将使用默认分辨率 1920x1080.')
+            src_w, src_h = 1920, 1080
+
         if self.output_resize:
             if 'x' in str(self.output_resize):
-                scale_args = ['-s', self.output_resize]
+                norm_w, norm_h = (int(x) for x in str(self.output_resize).lower().split('x'))
             else:
-                w, h = FFprobe.get_resolution(video)
-                if not (h and w):
-                    self.logger.warning(f'获取视频 {video} 分辨率失败, 将使用默认分辨率 1920x1080.')
-                    w, h = 1920, 1080
                 scale = float(self.output_resize)
-                w, h = int(w*scale), int(h*scale)
-                scale_args = ['-s', f'{w}x{h}']
+                norm_w, norm_h = int(src_w*scale), int(src_h*scale)
         else:
-            scale_args = ['-noautoscale']
+            norm_w, norm_h = src_w, src_h
 
         if platform.system().lower() == 'windows':
             danmaku = danmaku.replace("\\", "/").replace(":/", "\\:/")
@@ -127,9 +132,20 @@ class DmRender(BaseRender):
             filter_name = '-filter_complex'
             filter_str = self.advanced_render_args.get('filter_complex')
             filter_str = replace_keywords(filter_str, {'danmaku': danmaku})
+            # 自定义滤镜保持原有行为：尺寸交给 ffmpeg 的 -s / -noautoscale 处理
+            if self.output_resize:
+                scale_args = ['-s', f'{norm_w}x{norm_h}']
+            else:
+                scale_args = ['-noautoscale']
         else:
             filter_name = '-vf'
-            filter_str = 'subtitles=filename=\'%s\'' % danmaku
+            filter_str = (
+                f'scale={norm_w}:{norm_h}:force_original_aspect_ratio=decrease,'
+                f'pad={norm_w}:{norm_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,'
+                f"subtitles=filename='{danmaku}'"
+            )
+            # 尺寸已经由滤镜保证，不再需要 -s / -noautoscale
+            scale_args = []
         
         ffmpeg_args += [
             '-fflags', '+discardcorrupt+genpts',
