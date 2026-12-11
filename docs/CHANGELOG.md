@@ -94,6 +94,11 @@ B站稿件**已上传成功**，但状态库里大量产物停在"已录制/上�
 
 ## 新增
 
+- **B站 fmp4 原画探测**：仅在接口未返回满足用户条件的普通原画（`AVC FLV` 最优先，
+  其次 `fmp4` 等普通原画）时，对 fmp4 流尝试“去掉画质后缀、不带参数”探测真原画；
+  同时严格优先满足用户的 `stream_cdn` / `stream_type` / `quality` / `engine` 配置，
+  可通过 `stream_option.bili_origin_probe: False` 关闭。
+  详见 [B站 fmp4 原画探测](bilibili_fmp4_origin.md)。
 - **斗鱼登录态取流**：新增 `douyu_watch_cookies`，可获取**长期有效的原画流**
   （不再 5 分钟后失效）。cookies **只用于取流**，开播判断与房间信息始终匿名。
 - **XML 弹幕支持**：渲染器与虚拟录制可直接处理 B站格式的 `.xml` 弹幕

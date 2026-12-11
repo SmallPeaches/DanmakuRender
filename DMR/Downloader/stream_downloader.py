@@ -449,13 +449,21 @@ class StreamDownloadTask():
         
         self.sess_id = uuid(8)
         self.segment_id = 1
-        if not self.liveapi.Onair():
+        onair = self.liveapi.Onair()
+        if onair is False:
             self._pipeSend('liveend', '直播已结束', )
             live_end = True
             time.sleep(start_check_interval)
 
         while self.loop:
-            if not self.liveapi.Onair():
+            onair = self.liveapi.Onair()
+            if onair is None:
+                # 接口异常 / 网络问题时无法判断是否在播，不能当成“已下播”：
+                # 否则一次网络抖动就可能被算进 stop_waited，误判直播结束、停止录制。
+                self.logger.debug('获取直播状态失败（接口异常），稍后重试.')
+                time.sleep(stop_check_interval)
+                continue
+            if onair is False:
                 restart_cnt = 0
                 if live_end:
                     time.sleep(start_check_interval)
@@ -483,7 +491,9 @@ class StreamDownloadTask():
                 self.stop()
                 exit(0)
             except Exception as e:
-                if self.liveapi.Onair():
+                if self.liveapi.Onair() is not False:
+                    # True（在播）或 None（接口异常、无法判断）都按“继续重试”处理；
+                    # 只有明确 False 才认为主播已下播，交给外层下播等待逻辑。
                     self.logger.exception(e)
                     self.stop_once()
                     self._pipeSend('liveerror', f'录制过程出错:{e}', dtype='Exception', data=e)
