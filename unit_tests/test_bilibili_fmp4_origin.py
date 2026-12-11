@@ -202,48 +202,62 @@ class TestFmp4Probe(DMRTestCase):
 
 
 class TestPickStream(DMRTestCase):
-    def test_prefers_probed_origin(self):
-        api = make_api()
-        urls = [
-            {'stream_url': 'https://a/live_1.flv?qn=1&suffix=origin', 'quality': 10000},
-            {'stream_url': 'https://b/live_a_1_2/index.m3u8', 'suffix': 'origin', 'probed': True, 'quality': 10000},
-        ]
-        self.assertEqual(api._pick_stream(urls)['stream_url'], 'https://b/live_a_1_2/index.m3u8')
-
-    def test_prefers_origin_over_pro(self):
-        api = make_api()
-        urls = [
-            {'stream_url': 'https://a/live_1_prohevc.m3u8?qn=1&suffix=prohevc', 'quality': 10000},
-            {'stream_url': 'https://b/live_1.m3u8?qn=1&suffix=origin', 'quality': 10000},
-        ]
-        self.assertIn('suffix=origin', api._pick_stream(urls)['stream_url'])
-
-    def test_prefers_flv_for_avc_origin(self):
+    def test_prefers_avc_flv_origin_over_other_origins_and_probed(self):
         api = make_api()
         urls = [
             {'stream_url': 'https://a/live_1.flv?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'flv-avc'},
             {'stream_url': 'https://b/live_1/index.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'fmp4-avc'},
             {'stream_url': 'https://c/live_1.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'ts-avc'},
+            {'stream_url': 'https://d/live_a_1_2/index.m3u8', 'suffix': 'origin', 'probed': True, 'quality': 10000, 'stream_type': 'fmp4-avc'},
         ]
         for _ in range(5):
-            self.assertIn('.flv', api._pick_stream(urls)['stream_url'])
+            self.assertEqual(api._pick_stream(urls)['stream_url'], 'https://a/live_1.flv?qn=1&suffix=origin')
 
-    def test_prefers_fmp4_for_hevc_origin(self):
+    def test_mixed_avc_flv_and_hevc_fmp4_prefers_avc_flv_origin(self):
         api = make_api()
         urls = [
-            {'stream_url': 'https://a/live_1.flv?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'flv-hevc'},
+            {'stream_url': 'https://a/live_1.flv?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'flv-avc'},
             {'stream_url': 'https://b/live_1/index.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'fmp4-hevc'},
         ]
         for _ in range(5):
-            self.assertIn('index.m3u8', api._pick_stream(urls)['stream_url'])
+            self.assertEqual(api._pick_stream(urls)['stream_url'], 'https://a/live_1.flv?qn=1&suffix=origin')
+
+    def test_prefers_fmp4_origin_over_ts_and_probed_when_no_avc_flv(self):
+        api = make_api()
+        urls = [
+            {'stream_url': 'https://a/live_1.flv?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'flv-hevc'},
+            {'stream_url': 'https://b/live_1.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'ts-hevc'},
+            {'stream_url': 'https://c/live_1/index.m3u8?qn=1&suffix=origin', 'quality': 10000, 'stream_type': 'fmp4-hevc'},
+            {'stream_url': 'https://d/live_a_1_2/index.m3u8', 'suffix': 'origin', 'probed': True, 'quality': 10000, 'stream_type': 'fmp4-hevc'},
+        ]
+        for _ in range(5):
+            self.assertEqual(api._pick_stream(urls)['stream_url'], 'https://c/live_1/index.m3u8?qn=1&suffix=origin')
+
+    def test_uses_probed_origin_when_no_normal_origin_exists(self):
+        api = make_api()
+        urls = [
+            {'stream_url': 'https://a/live_1_bluray.flv?qn=1&suffix=bluray', 'quality': 10000, 'stream_type': 'flv-avc'},
+            {'stream_url': 'https://b/live_1_prohevc/index.m3u8?qn=1&suffix=prohevc', 'quality': 10000, 'stream_type': 'fmp4-hevc'},
+            {'stream_url': 'https://c/live_a_1_2/index.m3u8', 'suffix': 'origin', 'probed': True, 'quality': 10000, 'stream_type': 'fmp4-avc'},
+        ]
+        self.assertEqual(api._pick_stream(urls)['stream_url'], 'https://c/live_a_1_2/index.m3u8')
 
     def test_prefers_pro_over_bluray(self):
         api = make_api()
         urls = [
-            {'stream_url': 'https://a/live_1_bluray.m3u8?qn=1&suffix=bluray', 'quality': 10000},
-            {'stream_url': 'https://b/live_1_prohevc.m3u8?qn=1&suffix=prohevc', 'quality': 10000},
+            {'stream_url': 'https://a/live_1_bluray.m3u8?qn=1&suffix=bluray', 'quality': 10000, 'stream_type': 'fmp4-avc'},
+            {'stream_url': 'https://b/live_1_prohevc.m3u8?qn=1&suffix=prohevc', 'quality': 10000, 'stream_type': 'fmp4-hevc'},
         ]
         self.assertIn('suffix=prohevc', api._pick_stream(urls)['stream_url'])
+
+    def test_fallback_bluray_prefers_avc_flv_then_fmp4(self):
+        api = make_api()
+        urls = [
+            {'stream_url': 'https://a/live_1_bluray.flv?qn=1&suffix=bluray', 'quality': 10000, 'stream_type': 'flv-avc'},
+            {'stream_url': 'https://b/live_1_bluray/index.m3u8?qn=1&suffix=bluray', 'quality': 10000, 'stream_type': 'fmp4-avc'},
+        ]
+        for _ in range(5):
+            self.assertIn('.flv', api._pick_stream(urls)['stream_url'])
 
     def test_non_origin_prefer_origin_false_keeps_selection(self):
         api = make_api()
@@ -477,6 +491,89 @@ class TestGetStreamUrl(DMRTestCase):
         self.assertIn('suffix=origin', url)
         self.assertEqual(api.sess.playinfo_calls, 1)
         self.assertEqual(api.sess.probe_calls, [])
+
+    def test_avc_flv_origin_skips_probe_even_when_fmp4_has_bluray(self):
+        payload = {
+            'code': 0,
+            'data': {
+                'playurl_info': {
+                    'playurl': {
+                        'stream': [
+                            {
+                                'protocol_name': 'http_stream',
+                                'format': [{
+                                    'format_name': 'flv',
+                                    'codec': [{
+                                        'codec_name': 'avc',
+                                        'current_qn': 10000,
+                                        'base_url': '/live_a.flv',
+                                        'url_info': [{'host': 'https://cdn1.example.com', 'extra': '?qn=10000&suffix=origin'}],
+                                    }],
+                                }],
+                            },
+                            {
+                                'protocol_name': 'http_hls',
+                                'format': [{
+                                    'format_name': 'fmp4',
+                                    'codec': [{
+                                        'codec_name': 'avc',
+                                        'current_qn': 10000,
+                                        'base_url': '/live_a_bluray/index.m3u8',
+                                        'url_info': [{'host': 'https://cdn1.example.com', 'extra': '?qn=10000&suffix=bluray'}],
+                                    }],
+                                }],
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+        api = _make_full_api([payload], working_hosts={'cdn1.example.com'})
+        url = api.get_stream_url(bili_watch_cookies='None')
+        self.assertEqual(url, 'https://cdn1.example.com/live_a.flv?qn=10000&suffix=origin')
+        self.assertEqual(api.sess.probe_calls, [])
+        self.assertEqual(api.sess.playinfo_calls, 1)
+
+    def test_explicit_fmp4_type_probes_even_when_flv_is_origin(self):
+        payload = {
+            'code': 0,
+            'data': {
+                'playurl_info': {
+                    'playurl': {
+                        'stream': [
+                            {
+                                'protocol_name': 'http_stream',
+                                'format': [{
+                                    'format_name': 'flv',
+                                    'codec': [{
+                                        'codec_name': 'avc',
+                                        'current_qn': 10000,
+                                        'base_url': '/live_a.flv',
+                                        'url_info': [{'host': 'https://cdn1.example.com', 'extra': '?qn=10000&suffix=origin'}],
+                                    }],
+                                }],
+                            },
+                            {
+                                'protocol_name': 'http_hls',
+                                'format': [{
+                                    'format_name': 'fmp4',
+                                    'codec': [{
+                                        'codec_name': 'avc',
+                                        'current_qn': 10000,
+                                        'base_url': '/live_a_bluray/index.m3u8',
+                                        'url_info': [{'host': 'https://cdn1.example.com', 'extra': '?qn=10000&suffix=bluray'}],
+                                    }],
+                                }],
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+        api = _make_full_api([payload], working_hosts={'cdn1.example.com'})
+        url = api.get_stream_url(bili_watch_cookies='None', stream_type='fmp4')
+        self.assertEqual(url, 'https://cdn1.example.com/live_a/index.m3u8')
+        self.assertTrue(len(api.sess.probe_calls) >= 2)
 
 
 class TestStreamUrlErrors(DMRTestCase):
