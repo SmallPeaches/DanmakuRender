@@ -48,7 +48,7 @@ def looks_like_inprogress_file(path: str | None) -> bool:
 
 
 def is_recovered_file_usable(path: str | None, size=None,
-                             *, min_size_mb: float = 30.0) -> bool:
+                             *, min_size_mb: float = 50.0) -> bool:
     """判断一个待恢复的产物是否"看起来正常"。
 
     **刻意不依赖 ffprobe**：服务器上探测失败既可能是文件损坏，也可能是环境里
@@ -56,7 +56,7 @@ def is_recovered_file_usable(path: str | None, size=None,
 
     1. **文件名以 ``[正在录制]`` 开头** —— 分段式引擎写出中间名就说明它确实开始
        录制了（这正是"录制中途被杀"留下的文件）；已改名的文件同样正常。
-    2. **文件大小达到阈值**（默认 30MB）—— 大小是"录到实质内容"的直接证据，
+    2. **文件大小达到阈值**（默认 50MB）—— 大小是"录到实质内容"的直接证据，
        不需要解析容器。
 
     两者都满足即视为正常，可以继续渲染/上传。大小取不到（文件不存在等）时返回

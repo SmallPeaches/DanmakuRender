@@ -27,6 +27,5 @@ class WebService:
             self.web_api.start()
     
     def stop(self):
-        return
-        if self.web_api:
+        if hasattr(self.web_api, 'stop'):
             self.web_api.stop()

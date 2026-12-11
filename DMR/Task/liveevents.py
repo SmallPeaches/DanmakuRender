@@ -30,6 +30,8 @@ _STATUS_TO_STATE = {
     'uploading': ArtifactState.UPLOADING,
     'uploaded': ArtifactState.UPLOADED,
     'cleaned': ArtifactState.CLEANED,
+    'error': ArtifactState.ERROR,
+    'skipped': ArtifactState.SKIPPED,
 }
 
 
@@ -55,11 +57,11 @@ class LiveEvents(BaseEvents):
             'downloader/liveend': self.onLiveEnd,
             'downloader/livestop': self.onLiveEnd,
             'render/end': self.onRenderEnd,
-            'render/error': self.defaultEvent,
+            'render/error': self.onRenderError,
             'uploader/end': self.onUploadEnd,
-            'uploader/error': self.defaultEvent,
-            'cleaner/end': self.defaultEvent,
-            'cleaner/error': self.defaultEvent,
+            'uploader/error': self.onUploadError,
+            'cleaner/end': self.onCleanEnd,
+            'cleaner/error': self.onCleanError,
             'default': self.defaultEvent,
         }
     
@@ -95,7 +97,9 @@ class LiveEvents(BaseEvents):
             return False
 
     def _sync_artifact(self, group_id: str, vtype: str, segment_idx: int,
-                       *, path=None, state=None, origin=None) -> None:
+                       *, path=None, state=None, origin=None,
+                       last_error: str | None = None,
+                       bump_attempts: bool = False) -> None:
         """把某个槽位的状态镜像到状态库。
 
         - ``state=None`` 时按当前内存状态推导；仍推导不出（``None``）则**不写入**，
@@ -132,12 +136,18 @@ class LiveEvents(BaseEvents):
                 self.state_repo.upsert_artifact(
                     key, group_id, segment_idx, kind, state,
                     path=path, origin=origin,
+                    attempts=1 if bump_attempts else None,
+                    last_error=last_error,
                 )
             else:
                 # 产物已存在（例如下载器已登记 SOURCE）→ 只更新状态与路径。
                 # 路径必须一并更新：渲染/转码完成后成品路径会变，
                 # 只写状态会留下一个指向旧文件的记录。
-                self.state_repo.set_artifact_state(key, state)
+                self.state_repo.set_artifact_state(
+                    key, state,
+                    last_error=last_error,
+                    bump_attempts=bump_attempts,
+                )
                 if path is not None:
                     self.state_repo.set_artifact_path(key, path=path)
             if file_obj is not None:
@@ -202,6 +212,9 @@ class LiveEvents(BaseEvents):
         sessions = self._sessions_by_id()
         messages = []
         touched_groups = []
+        # 记录已转码完成的 src_video（即来自 RENDERED 的成品），避免恢复时重复转码
+        rendered_sources: set[tuple[str, int]] = set()
+        resumed_indices: dict[str, set[int]] = {}
 
         for item in artifacts:
             session = sessions.get(item.session_id)
@@ -245,8 +258,17 @@ class LiveEvents(BaseEvents):
                 group.append(self._blank_segment_state())
             vtype = _KIND_TO_VTYPE.get(artifact.kind, 'src_video')
             group[index][vtype].update({'status': 'ready', 'file': video})
+            if artifact.kind is ArtifactKind.SOURCE and artifact.state is ArtifactState.RENDERED:
+                rendered_sources.add((item.session_id, index))
+            resumed_indices.setdefault(item.session_id, set()).add(index)
             if item.session_id not in touched_groups:
                 touched_groups.append(item.session_id)
+
+        common_args = self.config['common_event_args']
+        auto_transcode = bool(common_args.get('auto_transcode'))
+        auto_render = bool(common_args.get('auto_render'))
+        auto_upload = bool(common_args.get('auto_upload'))
+        auto_clean = bool(common_args.get('auto_clean'))
 
         for group_id in touched_groups:
             self.logger.info(f'恢复 {len(self.state_dict[group_id])} 个分段待处理（{group_id}）。')
@@ -254,11 +276,41 @@ class LiveEvents(BaseEvents):
             # 也会被触发，与 onLiveEnd 的行为保持一致。
             if self._session_has_ended(group_id):
                 self.ended_dict[group_id] = time.time()
-            if self.config['common_event_args'].get('auto_upload'):
+
+            for index in sorted(resumed_indices.get(group_id, ())):
+                video_state = self.state_dict[group_id][index]
+                pre_info = video_state['src_video_pre']
+                src_info = video_state['src_video']
+                dm_info = video_state['dm_video']
+                raw_video = (
+                    (pre_info['file'] if pre_info['status'] == 'ready' else None)
+                    or (src_info['file'] if src_info['status'] == 'ready' else None)
+                )
+
+                # 若开启转码且该分段尚无已转码成品，则从原始流重新派发转码，
+                # 避免把未转码的占位 src_video 直接当作已转码视频上传。
+                if auto_transcode and (group_id, index) not in rendered_sources and raw_video is not None:
+                    messages.append(self._dispatch_transcode(group_id, index, raw_video))
+
+                # 若开启弹幕渲染且弹幕版尚未就绪，从源视频重新派发弹幕渲染。
+                if auto_render and dm_info['status'] is None and raw_video is not None:
+                    dm_file = getattr(raw_video, 'dm_file_id', None)
+                    if dm_file and os.path.exists(dm_file):
+                        messages.append(self._dispatch_dmrender(group_id, index, raw_video))
+                    else:
+                        self.logger.warning(
+                            f'恢复产物 {group_id} 分段 {index + 1} 缺少可用弹幕文件 '
+                            f'{dm_file!r}，跳过弹幕渲染。'
+                        )
+
+            if auto_upload:
                 messages += self._check_for_upload(group_id)
 
+        if auto_clean and not auto_upload and touched_groups:
+            messages += self._check_for_clean()
+
         if messages:
-            self.logger.info(f'已重新派发 {len(messages)} 个处理任务（渲染/上传）。')
+            self.logger.info(f'已重新派发 {len(messages)} 个处理任务（渲染/上传/清理）。')
         return messages
 
     def _promote_intermediate_name(self, video, item) -> object:
@@ -442,6 +494,67 @@ class LiveEvents(BaseEvents):
             }
         )
     
+    def _build_render_message(self, mode: str, suffix_label: str,
+                              video: VideoInfo, render_args: dict) -> tuple[str, PipeMessage]:
+        """构造渲染/转码任务消息与目标输出路径（``transcode`` 与 ``dmrender`` 共用）。"""
+        fmt = render_args.get('format', 'mp4')
+        if render_args.get('output_name'):
+            filename = f"{replace_keywords(render_args['output_name'], video, replace_invalid=True)}.{fmt}"
+        else:
+            filename = f"{os.path.splitext(os.path.basename(video.path))[0]}（{suffix_label}）.{fmt}"
+        if render_args.get('output_dir'):
+            output_dir = render_args['output_dir']
+        else:
+            output_dir = os.path.dirname(video.path) + f'（{suffix_label}）'
+        output = os.path.join(output_dir, filename)
+        msg = PipeMessage(
+            source=self.name,
+            target='render',
+            event='newtask',
+            request_id=uuid(),
+            data={
+                'taskname': self.name,
+                'mode': mode,
+                'video': video,
+                'output': output,
+                'args': render_args,
+            },
+        )
+        return output, msg
+
+    def _dispatch_transcode(self, group_id: str, idx: int, video: VideoInfo) -> PipeMessage:
+        """派发转码任务并同步状态（正常分段与重启恢复共用）。"""
+        transcode_args = self.config['render_args']['transcode']
+        _, transcode_msg = self._build_render_message('transcode', '转码后', video, transcode_args)
+        seg_state = self.state_dict[group_id][idx]
+        seg_state['src_video_pre'].update({'status': 'ready', 'file': video})
+        seg_state['src_video']['status'] = 'rendering'
+        seg_state['src_video']['file'] = None
+        if transcode_msg.request_id not in seg_state['src_video']['wait']:
+            seg_state['src_video']['wait'].append(transcode_msg.request_id)
+        # 产物语义是"替代"：src_video_pre 是转码前的原始录制流，src_video 是转码结果。
+        segment_idx = getattr(video, 'segment_id', None) or (idx + 1)
+        self._sync_artifact(group_id, 'src_video_pre', segment_idx,
+                            path=video, state=ArtifactState.RECORDED)
+        self._sync_artifact(group_id, 'src_video', segment_idx,
+                            state=ArtifactState.RENDERING)
+        return transcode_msg
+
+    def _dispatch_dmrender(self, group_id: str, idx: int, video: VideoInfo) -> PipeMessage:
+        """派发弹幕渲染任务并同步状态（正常分段与重启恢复共用）。"""
+        render_args = self.config['render_args']['dmrender']
+        output, render_msg = self._build_render_message('dmrender', '弹幕版', video, render_args)
+        seg_state = self.state_dict[group_id][idx]
+        seg_state['dm_video']['status'] = 'rendering'
+        if render_msg.request_id not in seg_state['dm_video']['wait']:
+            seg_state['dm_video']['wait'].append(render_msg.request_id)
+        # 弹幕版是独立产物，先登记渲染中的目标路径
+        segment_idx = getattr(video, 'segment_id', None) or (idx + 1)
+        self._sync_artifact(group_id, 'dm_video', segment_idx,
+                            path=output, state=ArtifactState.RENDERING,
+                            origin=getattr(video, 'dm_file_id', None))
+        return render_msg
+
     def onLiveSegment(self, message:PipeMessage):
         self.logger.info(f'{self.name}: {message.msg}')
         video:VideoInfo = message.data
@@ -450,6 +563,7 @@ class LiveEvents(BaseEvents):
             self.state_dict[video.group_id].append(video_state)
         else:
             self.state_dict[video.group_id] = [video_state]
+        idx = len(self.state_dict[video.group_id]) - 1
 
         # 分段已落盘：把源视频登记为 RECORDED（并补上弹幕附属文件）。
         # 下载器通常已登记过，这里是幂等补充（例如虚拟下载/视频下载等不经过下载器分段的路径）。
@@ -457,81 +571,20 @@ class LiveEvents(BaseEvents):
                             path=video, state=ArtifactState.RECORDED)
 
         ret_msgs = []
-        if self.config['common_event_args'].get('auto_transcode'):
-            transcode_args = self.config['render_args']['transcode']
-            if transcode_args.get('output_name'):
-                filename = replace_keywords(transcode_args['output_name'], video, replace_invalid=True) + \
-                        f".{transcode_args.get('format','mp4')}"
-            else:
-                filename = os.path.splitext(os.path.basename(video.path))[0] + \
-                        f"（转码后）.{transcode_args.get('format','mp4')}"
-            if transcode_args.get('output_dir'):
-                output_dir = transcode_args.get('output_dir')
-            else:
-                output_dir = os.path.dirname(video.path) + '（转码后）'
-            output = os.path.join(output_dir, filename)
-            transcode_msg = PipeMessage(
-                source=self.name,
-                target='render',
-                event='newtask',
-                request_id=uuid(),
-                data={
-                    'taskname': self.name,
-                    'mode': 'transcode',
-                    'video': video,
-                    'output': output,
-                    'args': transcode_args,
-                }
-            )
-            self.state_dict[video.group_id][-1]['src_video_pre'].update({'status': 'ready', 'file': video})
-            self.state_dict[video.group_id][-1]['src_video']['status'] = 'rendering'
-            self.state_dict[video.group_id][-1]['src_video']['wait'].append(transcode_msg.request_id)
-            # 产物语义是"替代"：src_video_pre 是转码前的原始录制流，src_video 是转码结果。
-            self._sync_artifact(video.group_id, 'src_video_pre', video.segment_id,
-                                path=video, state=ArtifactState.RECORDED)
-            self._sync_artifact(video.group_id, 'src_video', video.segment_id,
-                                state=ArtifactState.RENDERING)
-            ret_msgs.append(transcode_msg)
+        common_args = self.config['common_event_args']
+        if common_args.get('auto_transcode'):
+            ret_msgs.append(self._dispatch_transcode(video.group_id, idx, video))
         else:
-            self.state_dict[video.group_id][-1]['src_video'].update({'status': 'ready', 'file': video})
-        
-        if self.config['common_event_args'].get('auto_render'):
-            render_args = self.config['render_args']['dmrender']
-            if render_args.get('output_name'):
-                filename = replace_keywords(render_args['output_name'], video, replace_invalid=True) + \
-                        f".{render_args.get('format','mp4')}"
-            else:
-                filename = os.path.splitext(os.path.basename(video.path))[0] + \
-                        f"（弹幕版）.{render_args.get('format','mp4')}"
-            if render_args.get('output_dir'):
-                output_dir = render_args.get('output_dir')
-            else:
-                output_dir = os.path.dirname(video.path) + '（弹幕版）'
-            output = os.path.join(output_dir, filename)
-            render_msg = PipeMessage(
-                source=self.name,
-                target='render',
-                event='newtask',
-                request_id=uuid(),
-                data={
-                    'taskname': self.name,
-                    'mode': 'dmrender',
-                    'video': video,
-                    'output': output,
-                    'args': render_args,
-                }
-            )
-            self.state_dict[video.group_id][-1]['dm_video']['status'] = 'rendering'
-            self.state_dict[video.group_id][-1]['dm_video']['wait'].append(render_msg.request_id)
-            # 弹幕版是独立产物，先登记渲染中的目标路径
-            self._sync_artifact(video.group_id, 'dm_video', video.segment_id,
-                                path=output, state=ArtifactState.RENDERING,
-                                origin=video.dm_file_id)
-            ret_msgs.append(render_msg)
+            self.state_dict[video.group_id][idx]['src_video'].update({'status': 'ready', 'file': video})
 
-        if self.config['common_event_args'].get('auto_upload'):
-            ret_msgs += self._check_for_upload(video.group_id, len(self.state_dict[video.group_id])-1)
-                
+        if common_args.get('auto_render'):
+            ret_msgs.append(self._dispatch_dmrender(video.group_id, idx, video))
+
+        if common_args.get('auto_upload'):
+            ret_msgs += self._check_for_upload(video.group_id, idx)
+        elif common_args.get('auto_clean'):
+            ret_msgs += self._check_for_clean()
+
         return ret_msgs
     
     def onLiveEnd(self, message:PipeMessage):
@@ -546,9 +599,12 @@ class LiveEvents(BaseEvents):
             self.logger.debug(f'No such group:{group_id}.')
         
         ret_msgs = []
-        if self.config['common_event_args'].get('auto_upload'):
+        common_args = self.config['common_event_args']
+        if common_args.get('auto_upload'):
             upload_msgs = self._check_for_upload(group_id)
             ret_msgs += upload_msgs
+        elif common_args.get('auto_clean'):
+            ret_msgs += self._check_for_clean()
 
         self._free_state_memory()
         
@@ -561,7 +617,7 @@ class LiveEvents(BaseEvents):
 
         - **时长已知**：按 ``min_length`` 判断（与原有行为一致）。
         - **时长未知**（恢复出的产物、升级前登记的旧数据、探测失败）：改用
-          **文件大小**判断，阈值取 ``recovery.min_valid_size_mb``（默认 30MB）。
+          **文件大小**判断，阈值取 ``recovery.min_valid_size_mb``（默认 50MB）。
           时间长度未知并不代表文件不可用，而大小是"录到实质内容"的直接证据；
           若沿用"未知就跳过"，恢复出来的产物会永远传不上去。
         """
@@ -725,6 +781,28 @@ class LiveEvents(BaseEvents):
             )
         return group
 
+    @staticmethod
+    def _error_text(message: PipeMessage) -> str:
+        if getattr(message, 'data', None) is not None:
+            return str(message.data)
+        return str(getattr(message, 'msg', '') or 'unknown error')
+
+    def _find_wait_slots(self, request_id: str, group_id: str = None):
+        """按 ``request_id`` 查找正在等待回包的 ``(group_id, idx, vtype, info)``。"""
+        if not request_id:
+            return []
+        matches = []
+        if group_id is not None:
+            groups = [(group_id, self.state_dict[group_id])] if group_id in self.state_dict else []
+        else:
+            groups = list(self.state_dict.items())
+        for gid, video_states in groups:
+            for idx, video_state in enumerate(video_states):
+                for vtype, info in video_state.items():
+                    if request_id in info['wait']:
+                        matches.append((gid, idx, vtype, info))
+        return matches
+
     def onRenderEnd(self, message:PipeMessage):
         self.logger.info(f'{self.name}: {message.msg}.')
         request_id = message.request_id
@@ -735,32 +813,58 @@ class LiveEvents(BaseEvents):
             # 拼接（``ret_msgs += func(msg)``），返回 None 会抛 TypeError。
             return []
         # 将状态信息中request_id对应的等待移除
-        for idx, video_state in enumerate(video_states):
-            for vtype, info in video_state.items():
-                if request_id in info['wait']:
-                    self.state_dict[video.group_id][idx][vtype]['wait'].remove(request_id)
-                    if len(self.state_dict[video.group_id][idx][vtype]['wait']) == 0:
-                        self.state_dict[video.group_id][idx][vtype]['status'] = 'ready'
-                        self.state_dict[video.group_id][idx][vtype]['file'] = video
-                        # 渲染/转码完成 → 结果成为该槽位的成品（RENDERED）
-                        self._sync_artifact(video.group_id, vtype, idx + 1,
-                                            path=video,
-                                            state=ArtifactState.RENDERED)
+        for gid, idx, vtype, info in self._find_wait_slots(request_id, video.group_id):
+            info['wait'].remove(request_id)
+            if len(info['wait']) == 0:
+                info['status'] = 'ready'
+                info['file'] = video
+                # 渲染/转码完成 → 结果成为该槽位的成品（RENDERED）
+                self._sync_artifact(gid, vtype, idx + 1,
+                                    path=video,
+                                    state=ArtifactState.RENDERED)
         
         ret_msgs = []
-        if self.config['common_event_args'].get('auto_upload'):
+        common_args = self.config['common_event_args']
+        if common_args.get('auto_upload'):
             upload_msgs = self._check_for_upload(video.group_id)
             ret_msgs += upload_msgs
+        elif common_args.get('auto_clean'):
+            ret_msgs += self._check_for_clean()
 
         return ret_msgs
+
+    def onRenderError(self, message:PipeMessage):
+        self.logger.error(f'{self.name}: {message.msg}')
+        err = self._error_text(message)
+        # 保留 request_id 在 wait 中：若用户后续通过 WebUI 重试成功，
+        # 仍沿用原 request_id 回包，onRenderEnd 需要它来接续后续上传/清理。
+        for gid, idx, vtype, info in self._find_wait_slots(message.request_id):
+            info['status'] = 'error'
+            self._sync_artifact(gid, vtype, idx + 1,
+                                state=ArtifactState.ERROR,
+                                last_error=err, bump_attempts=True)
+        return []
     
     def _check_for_clean(self, group_id=None):
         ret_msgs = []
-        clean_args = self.config['clean_args']
-        for group_id, video_states in self.state_dict.items():
+        clean_args = self.config.get('clean_args') or {}
+        auto_upload = bool(self.config['common_event_args'].get('auto_upload'))
+        eligible_status = 'uploaded' if auto_upload else 'ready'
+        if group_id is not None:
+            groups = [(group_id, self.state_dict[group_id])] if group_id in self.state_dict else []
+        else:
+            groups = list(self.state_dict.items())
+        for gid, video_states in groups:
             for idx, video_state in enumerate(video_states):
                 for vtype, info in video_state.items():
-                    if info['status'] != 'uploaded':
+                    if info['status'] != eligible_status:
+                        continue
+                    # 防误删：仍有下游渲染/转码任务正在读取该源视频时，等待其完成后再清理
+                    if vtype == 'src_video' and video_state['dm_video']['status'] == 'rendering':
+                        continue
+                    if vtype == 'src_video_pre' and (
+                            video_state['src_video']['status'] == 'rendering'
+                            or video_state['dm_video']['status'] == 'rendering'):
                         continue
                     for clean_file_types, clean_arg in clean_args.items():
                         # 判断当前视频是否需要清理
@@ -774,14 +878,14 @@ class LiveEvents(BaseEvents):
                             # 判断是否需要清理源文件
                             if vtype == 'dm_video' and arg.get('w_srcfile', False) == True and video_state['src_video']['file'] is not None:
                                 files.append(video_state['src_video']['file'])
-                                self.state_dict[group_id][idx]['src_video']['status'] = 'cleaned'
-                                self._sync_artifact(group_id, 'src_video', idx + 1,
+                                self.state_dict[gid][idx]['src_video']['status'] = 'cleaned'
+                                self._sync_artifact(gid, 'src_video', idx + 1,
                                                     state=ArtifactState.CLEANED)
                             # 判断是否需要清理源文件（转码前）
                             if vtype == 'src_video' and arg.get('w_srcpre', True) == True and video_state['src_video_pre']['file'] is not None:
                                 files.append(video_state['src_video_pre']['file'])
-                                self.state_dict[group_id][idx]['src_video_pre']['status'] = 'cleaned'
-                                self._sync_artifact(group_id, 'src_video_pre', idx + 1,
+                                self.state_dict[gid][idx]['src_video_pre']['status'] = 'cleaned'
+                                self._sync_artifact(gid, 'src_video_pre', idx + 1,
                                                     state=ArtifactState.CLEANED)
 
                             clean_msg = PipeMessage(
@@ -797,8 +901,9 @@ class LiveEvents(BaseEvents):
                                     'args': arg,
                                 }
                             )
-                            self.state_dict[group_id][idx][vtype]['status'] = 'cleaned'
-                            self._sync_artifact(group_id, vtype, idx + 1,
+                            info['wait'].append(clean_msg.request_id)
+                            self.state_dict[gid][idx][vtype]['status'] = 'cleaned'
+                            self._sync_artifact(gid, vtype, idx + 1,
                                                 state=ArtifactState.CLEANED)
                             ret_msgs.append(clean_msg)
 
@@ -822,7 +927,9 @@ class LiveEvents(BaseEvents):
             need_free = True
             for idx, video_state in enumerate(self.state_dict[group_id]):
                 for vtype, info in video_state.items():
-                    if info['status'] is not None and info['status'] != final_status:
+                    # ``'error'`` 不立即释放：72 小时内允许用户通过 WebUI 重试并接续后续流程；
+                    # ``'skipped'``（不可用产物）无后续回调，不阻塞释放。
+                    if info['status'] is not None and info['status'] not in (final_status, 'skipped'):
                         need_free = False
                         break
                 if not need_free: break
@@ -841,16 +948,13 @@ class LiveEvents(BaseEvents):
         self.logger.info(f'{self.name}: {message.msg}.')
         request_id = message.request_id
         # 将状态信息中request_id对应的等待移除
-        for group_id, video_states in self.state_dict.items():
-            for idx, video_state in enumerate(video_states):
-                for vtype, info in video_state.items():
-                    if request_id in info['wait']:
-                        self.state_dict[group_id][idx][vtype]['wait'].remove(request_id)
-                        if len(self.state_dict[group_id][idx][vtype]['wait']) == 0:
-                            self.state_dict[group_id][idx][vtype]['status'] = 'uploaded'
-                            # 全部待处理请求都结束了 → 该产物确实已进稿件
-                            self._sync_artifact(group_id, vtype, idx + 1,
-                                                state=ArtifactState.UPLOADED)
+        for gid, idx, vtype, info in self._find_wait_slots(request_id):
+            info['wait'].remove(request_id)
+            if len(info['wait']) == 0:
+                info['status'] = 'uploaded'
+                # 全部待处理请求都结束了 → 该产物确实已进稿件
+                self._sync_artifact(gid, vtype, idx + 1,
+                                    state=ArtifactState.UPLOADED)
         
         ret_msgs = []
         if self.config['common_event_args'].get('auto_clean'):
@@ -858,6 +962,38 @@ class LiveEvents(BaseEvents):
             ret_msgs += clean_msgs
         
         return ret_msgs
+
+    def onUploadError(self, message:PipeMessage):
+        self.logger.error(f'{self.name}: {message.msg}')
+        err = self._error_text(message)
+        # 保留 request_id 在 wait 中：WebUI 重试成功后仍沿用原 request_id 回包。
+        for gid, idx, vtype, info in self._find_wait_slots(message.request_id):
+            info['status'] = 'error'
+            self._sync_artifact(gid, vtype, idx + 1,
+                                state=ArtifactState.ERROR,
+                                last_error=err, bump_attempts=True)
+        return []
+
+    def onCleanEnd(self, message:PipeMessage):
+        self.logger.info(f'{self.name}: {message.msg}')
+        request_id = message.request_id
+        for _gid, _idx, _vtype, info in self._find_wait_slots(request_id):
+            if request_id in info['wait']:
+                info['wait'].remove(request_id)
+        return []
+
+    def onCleanError(self, message:PipeMessage):
+        self.logger.error(f'{self.name}: {message.msg}')
+        err = self._error_text(message)
+        request_id = message.request_id
+        for gid, idx, vtype, info in self._find_wait_slots(request_id):
+            if request_id in info['wait']:
+                info['wait'].remove(request_id)
+            info['status'] = 'error'
+            self._sync_artifact(gid, vtype, idx + 1,
+                                state=ArtifactState.ERROR,
+                                last_error=err, bump_attempts=True)
+        return []
 
     def onExit(self, *args, **kwargs) -> None:
         self.logger.info(f'{self.name}: 任务结束.')

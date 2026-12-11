@@ -85,7 +85,7 @@ class StreamDownloadTask():
     
     def _pipeSend(self, event, msg, target=None, dtype=None, data=None, **kwargs):
         if self.send_queue:
-            target = target if target else f'replay/{self.taskname}'
+            target = target if target else self.taskname
             msg = PipeMessage(
                 source='downloader',
                 target=target,
@@ -299,7 +299,7 @@ class StreamDownloadTask():
             self.segment_start_time = datetime.now()
             return
 
-        self._pipeSend(event='livesegment', msg=f'视频分段 {newfile} 录制完成.', target=f'replay/{self.taskname}', dtype='VideoInfo', data=video_info)
+        self._pipeSend(event='livesegment', msg=f'视频分段 {newfile} 录制完成.', target=self.taskname, dtype='VideoInfo', data=video_info)
         # 登记到状态库：文件已封闭，可以安全记录
         self._record_segment(video_info)
         new_room_info = retry_safe(self.liveapi.GetRoomInfo)
@@ -433,6 +433,14 @@ class StreamDownloadTask():
                     self.logger.debug('LIVE END.')
                     return
 
+    @staticmethod
+    def _parse_restart_interval(restart_interval) -> tuple:
+        if isinstance(restart_interval, (int, float)):
+            return restart_interval, restart_interval, restart_interval
+        if isinstance(restart_interval, (list, tuple)) and len(restart_interval) == 3:
+            return tuple(restart_interval)
+        return 0, 10, 60
+
     def start_helper(self):
         self.loop = True
         stop_waited = 0  # 已经等待的时间（下播但是还没停止）
@@ -440,10 +448,7 @@ class StreamDownloadTask():
         live_end = False
         restart_cnt = 0     # 出错重启次数
         restart_interval = self.advanced_video_args.get('restart_interval', (0, 10, 60))  # 重启间隔时间
-        if isinstance(restart_interval, (int, float)):
-            restart_interval_min = restart_interval_step = restart_interval_max = restart_interval
-        else:
-            restart_interval_min, restart_interval_step, restart_interval_max = 0, 10, 60
+        restart_interval_min, restart_interval_step, restart_interval_max = self._parse_restart_interval(restart_interval)
         start_check_interval = self.advanced_video_args.get('start_check_interval', 60)  # 开播检测时间
         stop_check_interval = self.advanced_video_args.get('stop_check_interval', 30)   # 下播检测间隔
         

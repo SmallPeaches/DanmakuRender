@@ -104,8 +104,8 @@ docs/                       installation.md、usage.md
 `DMREngine` 持有 `plugin_dict`（downloader/render/uploader/cleaner/webservice）与 `task_dict`（每个录制任务一个 `ReplayTask`）。所有组件不直接互相调用，统一通过 `PipeMessage(source, target, event, request_id, dtype, data)` 投递到 `recv_queue`，由 `DMREngine._pipeRecvMonitor` 路由：
 
 - `target == 'engine'` → 引擎自己处理（`addtask` / `deltask` / `info`）
-- `target == 'replay/<taskname>'` → 投递给对应任务的 `send_queue`
-- `target in {'render','uploader','cleaner','downloader'}` → 投递给对应插件
+- `target in {'render','uploader','cleaner','downloader'}` → 投递给对应插件（插件名保留优先，避免被同名任务遮蔽）
+- `target in task_dict`（裸任务名）→ 投递给对应任务的 `send_queue`（已完全去除历史 `replay/` 前缀）
 
 ### 3.2 配置合并（**改配置项必须看这里**）
 
@@ -163,10 +163,10 @@ bilibili/douyu/huya/cc/twitch 弹幕目前都在 `site_class`（类方法）里�
 
 **由此推出两条容易搞错的行为**：
 
-1. `clean_args.*.w_srcpre`（`liveevents.py:276-278`）的含义是"**被替代品可清理**"——即 `src_video` 已产出后，`src_video_pre` 才可以删除。它**不是**"链上的下一环"。
-2. `clean_args.*.w_srcfile`（`liveevents.py:272-274`）只对 `dm_video` 生效：清理弹幕版时顺带清理 `src_video`。**前提是不上传原视频**，否则原视频上传会失败（`docs/usage.md:799` 也有此警告）。
+1. `clean_args.*.w_srcpre`（`liveevents.py`）的含义是"**被替代品可清理**"——即 `src_video` 已产出后，`src_video_pre` 才可以删除。它**不是**"链上的下一环"。
+2. `clean_args.*.w_srcfile`（`liveevents.py`）只对 `dm_video` 生效：清理弹幕版时顺带清理 `src_video`。**前提是不上传原视频**，否则原视频上传会失败（`docs/usage.md` 也有此警告）。
 
-⚠️ 这两个 `w_*` 开关目前**行为与文档描述一致**，但只在 `info['status'] == 'uploaded'` 时才会被检查（`liveevents.py:264`），而 `_check_for_clean` 只被 `onUploadEnd` 调用——因此 `auto_clean=True` 且 `auto_upload=False` 时清理**完全不执行**（见 [维护记录](maintainer-log.md) 第 8 节与 [`TODO.md`](TODO.md) B7.4）。
+当前 `_check_for_clean()` 会在全量组范围内检查，支持 `auto_upload=True`（清理 `'uploaded'`）与 `auto_upload=False`（在分段完成、直播结束、渲染结束及恢复重驱动时自动清理 `'ready'`）；当下游 `dm_video` 或转码中的 `src_video` 仍处于 `'rendering'` 时会自动跳过源视频，防止在渲染读取期间误删。
 
 ### 3.6 上传"续传"与"同组"语义 —— **已核实，两者是不同机制，勿混淆**
 
@@ -180,7 +180,7 @@ bilibili/douyu/huya/cc/twitch 弹幕目前都在 `site_class`（类方法）里�
 
 **"可以继续"的正确含义 = 同一 `upload_group` 要归入同一稿件**（例如 `src_video` 的第 5/6/7 段应是同一稿件的 P5/P6/P7，而非三个独立稿件）。
 
-承载这一归属的状态**全在内存，从未落盘**：
+P1 落地前上述状态仅存内存；当前已由 `DMR/state/` 将会话、产物与上传组 `remote_id` 持久化到 `logs/dmr_state.db`（详见第 8 节与 [维护记录](maintainer-log.md)）：
 
 | 状态 | 位置 | 丢失后果 |
 |---|---|---|
@@ -196,16 +196,8 @@ bilibili/douyu/huya/cc/twitch 弹幕目前都在 `site_class`（类方法）里�
 
 ### 4.1 Git
 
-- 分支：`v5`（`remotes/origin/HEAD → origin/v4`）
-- HEAD：`2eb6080 feat: 录制斗鱼时移流的功能(#545)`
-- 未提交改动（**属于他人/既有进行中工作，未处理**）：
-
-| 文件 | 改动摘要 |
-|---|---|
-| `DMR/LiveAPI/danmaku/bilibili.py` | `get_ws_info` 增加 `bili_dm_cookies` 参数，读 cookie 文件、拼 `cookie` 头、取 `uid` |
-| `DMR/LiveAPI/douyu.py` | `get_stream_urls` 增加 `douyu_watch_cookies` 参数，读 cookie 文件到局部变量 |
-| `configs/global.yml` | 大量个人化参数（bili_watch_cookies 指向 `bili-xiaohao.json`、重启间隔、最小文件大小、streamlink 代理、渲染编码器、上传引擎改 `biliwebapi`、account 改 `bili-xiaohao` 等） |
-| `AGENT.md` | 未跟踪文件（项目工作规则） |
+- 分支：`v5`（基准提交 `54b0718`）
+- 暂缓处理的既有未提交 WIP：`DMR/LiveAPI/danmaku/bilibili.py`（`bili_dm_cookies` 待“获取详细弹幕发送者名称”新功能完成时一并完善）；工作区同时包含 [AGENTS.md](file:///d:/Code/DanmakuRender/AGENTS.md) 规则文档。
 
 ### 4.2 配置文件分工
 
@@ -228,11 +220,12 @@ bilibili/douyu/huya/cc/twitch 弹幕目前都在 `site_class`（类方法）里�
 | YAML 重复键 | 逐行扫描 `configs/global.yml` 的 `custom` 段 | ❌ **存在重复键**：`upload_args.custom` 中 `realtime` 出现两次（`:498 realtime: 1`、`:505 realtime: True`）。PyYAML 静默保留后者，因此解析结果为 `{'engine': 'subprocess', 'realtime': True, 'retry': 5, 'timeout': 0, 'min_length': 60, 'command': None}` —— 重复判断必须看原始文本，解析后的结果看不出来 |
 | cookie 文件结构 | 解析 `.login_info/bili-xiaohao.json` | `cookie_info.cookies` 列表；无 `buvid3/buvid4`；`DedeUserID` 为 str |
 | **启动路径可用** | 按 `main.py` 真实顺序调用 `DanmakuRender(config).start()` | ✅ 通过：4 个插件（downloader/render/uploader/cleaner）与任务 `test` 全部装配成功 |
-| `DMREngine.start()` 幂等性 | 在已注册插件/任务后再次调用 `engine.start()` | ❌ 抛 `ValueError: too many values to unpack (expected 2)`（`DMR/engine.py:69`） |
-| Task 事件路由 | 注入 `PipeMessage(source='engine', target='replay/mytask', event='ready')` | ✅ 通过：产出 `target='downloader', event='newtask'` 消息，证明 `onReady` → 下载器链路正常 |
-| `ReplayTask.add_event` | 同一事件连续注册两个 handler | ❌ handler 数仍为 1（`replaytask.py:21-23` 的 append 被无条件覆盖） |
-| `LiveEvents._check_for_upload` | 非实时上传 + 所有分段短于 `min_length` | ❌ 抛 `IndexError: list index out of range`（`liveevents.py:214`） |
-| `LiveEvents._check_for_clean` | 清理规则不匹配时是否改状态 | ❌ 仍被置为 `'cleaned'`（`liveevents.py:294` 缩进层级错误） |
+| `DMREngine.start()` 幂等性 | 在已注册插件/任务后再次调用 `engine.start()` | ✅ **已修复**：改为 `.items()` 迭代并正确更新对应 `[name]['status']` |
+| Task 事件路由 | 注入 `PipeMessage(source='engine', target='mytask', event='ready')` | ✅ 通过：产出 `target='downloader', event='newtask'` 消息，且已彻底去除 `replay/` 前缀 |
+| `ReplayTask.add_event` | 同一事件连续注册两个 handler / list 值嵌套 | ✅ **已修复**：改为追加而不覆写，并兼容 list 注册与展开 |
+| `LiveEvents._check_for_upload` | 非实时上传 + 所有分段短于 `min_length` | ✅ **已修复**：判空跳过，不再抛 `IndexError` |
+| `LiveEvents._check_for_clean` | 规则不匹配 / 非上传场景 / 下游渲染中 | ✅ **已修复**：仅命中规则时改状态，支持无上传 `auto_clean` 并保护渲染中的源视频 |
+| `LiveEvents` 错误态与清理回调 | `render/error`、`uploader/error`、`cleaner/end`、`cleaner/error` | ✅ **已修复**：错误落库为 `ArtifactState.ERROR` 并计入 `last_error`/`attempts`，清理回包消费 `wait` |
 | `LiveEvents._free_state_memory` | 组内含未完成分段（`uploading`/`ready`） | ✅ 正确保留不释放（需 `ended_dict` 存时间戳；若存 `True` 会走 72 小时超时分支误删） |
 | `retry_resume` 归属 | `Config('configs/global.yml')` 检查三个上传目标的键集合 | ✅ 仅 `upload_args.youtube` 有 `retry_resume`；`bilibili` / `custom` 均无 → **字节级续传只有 YouTube 支持** |
 | 产物语义 | 读 `liveevents.py:51-53,87,92,248,272-278` + `stream_downloader.py:51` | ✅ `src_video_pre`=转码前原始流；`src_video`=转码后**替代**它；`w_srcpre`="被替代品可清理" |
@@ -267,8 +260,8 @@ Task 层的完整问题清单见 [`TODO.md`](TODO.md) 的 B7 节。
 | C3 | `DMR/LiveAPI/danmaku/bilibili.py:25,48` 连续创建两个 `aiohttp.ClientSession` | 第一个仅用于 room_init，随后被弃置 | 资源浪费，轻微 |
 | C4 | `configs/global.yml` 中 `huya_mobile_api` 被删除，`docs/usage.md:351` 仍记录该键 | 文档与配置漂移；`DMR/LiveAPI/douyu.py:307-308` 仍接收该参数 | 文档问题，优先级低 |
 | C5 | `configs/global.yml` `upload_args.custom` 曾出现 `realtime` 键重复（`realtime: 1` 与 `realtime: True`），YAML 静默取后者 | 脏配置隐患 | ★**已修复**：`global.yml` 现与 `default.yml` 一致，且在基准里补上了 `realtime: True`（自定义上传必须启用） |
-| C6 | `DMR/WebService/__init__.py:30-32` 的 `stop()` 首行即 `return` | 后续 stop 逻辑为死代码 | 无害 |
-| C7 | `DMR/engine.py:69-73, 75-80` | **潜伏缺陷（当前不触发）**：`for name, plugin in self.plugin_dict.values():` 每次迭代产出的是**单个 dict**（4 个键），解包成 2 个名字必然 `ValueError: too many values to unpack (expected 2)`；下一行 `self.plugin_dict['name']` 也是笔误（应为循环变量）。**之所以现在不爆炸**：`DMR/__init__.py:29` 是在 `plugin_dict`/`task_dict` **仍为空**时先调 `engine.start()`，插件随后由 `add_plugin` 自己 `start()`。已实测：按 main.py 顺序调用 `dmr.start()` 正常；但此时再调一次 `engine.start()` 立即抛 `ValueError`（非幂等）。 | 潜伏 bug + 死代码，优先级低但属真实缺陷 |
+| C6 | `DMR/WebService/__init__.py` 的 `stop()` 首行曾有无效 `return` | 后续 stop 逻辑不可达 | ★**已修复**：移除死代码，按 `hasattr(self.web_api, 'stop')` 安全停止 |
+| C7 | `DMR/engine.py` `start()` 循环解包与 `'name'` 笔误 | 非幂等且重复调用抛 `ValueError` | ★**已修复**：改为 `.items()` 迭代并使用循环变量 `name` |
 | C8 | `.pyc` 写入被拒绝（`DMR/**/__pycache__/*.pyc.NNNN` PermissionError） | 编译缓存无法更新，用 `python -B` 或 `PYTHONDONTWRITEBYTECODE=1` 规避 | 环境问题，不影响运行 |
 
 ### 6.3 环境相关
@@ -298,9 +291,9 @@ Task 层的完整问题清单见 [`TODO.md`](TODO.md) 的 B7 节。
 - **决策 2（状态持久化）**：**先只做三样** —— 非终态 artifact、`upload_group.remote_id`（`bvid`）、`upload_group` 成员清单。不改配置格式、不动录制主流程。
 - **决策 3（取流凭据）**：**不建通用凭据体系**，作为插件普通选项（cookies）即可。
 
-**阶段顺序**：P0 测试骨架 ✅ → **P1 持久化（存储/对账/启动接线已完成，写入点待接）** → P2 默认产物图 + 可选 `artifacts:` → P3 插件注册表 → P4 REST + SSE → P5 后处理 Action 链 → P6 恢复 UI。
+**阶段顺序**：P0 测试骨架 ✅ → **P1 持久化 + 第一批稳定/安全修复 ✅** → P2 默认产物图 + 可选 `artifacts:` → P3 插件注册表 → P4 REST + SSE → P5 后处理 Action 链 → P6 恢复 UI。
 
-### 8.0 状态持久化与启动对账（P1 进行中）
+### 8.0 状态持久化与启动对账（P1 已完成，含 `ERROR` 状态与恢复闭环）
 
 新增**单一模块** `DMR/state/`（不另建顶层目录，按功能模块组织）：
 
@@ -330,16 +323,15 @@ DMR/state/
 
 1. **上传组稿件归属**（`Uploader` + `biliwebapi`/`biliuprs`）：重启后同一 upload_group 复用既有 bvid，新分段追加到同一稿件；两个 B 站引擎都支持。
 2. **场次与产物登记**（`stream_downloader.py` + 四个下载引擎）：登记场次（含主播/房间元信息）与已完成分段；引擎上报"正在写入的文件"，使录制中途被强杀后残file可被对账按 `recovery.on_interrupted_file` 处置（`ask`/`keep`/`discard`）。
-3. **渲染/上传/清理进度**（`liveevents.py`）：`state_dict` 仍是运行时真相，关键状态变化镜像到状态库 —— 重启后可知"哪些分段还没渲染/上传/清理"。
+3. **渲染/上传/清理进度与异常持久化**（`liveevents.py`）：`state_dict` 仍是运行时真相，关键状态变化镜像到状态库 —— 包含渲染/上传/清理异常落库为 `ArtifactState.ERROR`（记录 `last_error` 与 `attempts`），以及在热更新新增/重载任务时自动注入 `state_repo`。
 
-**顺带修复的两个已记录缺陷**：B7.1（`_check_for_upload` 空候选 `IndexError`）、B7.2（`_check_for_clean` 无条件标记 `cleaned`）。两者的 `expectedFailure` 用例已转为通过。
+**已修复的历史记录缺陷**：B7.1（`_check_for_upload` 空候选 `IndexError`）、B7.2（`_check_for_clean` 无条件标记 `cleaned`）、B7.3（`add_event` 覆盖与 list 嵌套、`render/error`/`uploader/error`/`cleaner/error` 不可达）、B7.4（`onCleanEnd`、`onCleanError` 与非上传 `auto_clean`）、B7.5（`DMREngine.start()` 循环解包与 `'name'` 笔误），以及 4 项单点运行时缺陷、非交互环境 `toolsmgr` 阻塞和 WebUI 配置路径穿越防护（并收紧默认 `host` 为 `127.0.0.1`）。
 
 **弹幕文件是视频的附属物**：`.ass` 记录在 `artifacts.danmaku_path`，不是独立产物。文件名在**该分段自己的** `segment_callback` 里由 `dmw.split()` 改成与视频同名（配对正确，已实测），`dm_file_id` 取 `split()` 返回的**实际落盘路径** —— 改名失败时回退为 `[正在录制]` 原名，避免登记一个不存在的路径。
 
-测试：`unit_tests/` 共 **437 个用例**，`Ran 437 tests ... OK (expected failures=5)`。
-剩余 5 个 `expectedFailure` 对应尚未修复的 B7.3（`add_event` 覆盖 / list 值嵌套）与 B7.5（`engine.start()` 循环解包）。
+测试：`unit_tests/` 共 **515 个用例**，`Ran 515 tests ... OK`（无 `expectedFailure`，无外部 `psutil` 依赖）。
 
-### 8.0.5 消息路由不再依赖 `replay/` 前缀（生产事故根因，已修复）
+### 8.0.5 消息路由完全移除 `replay/` 前缀（已修复）
 
 **现象**：B站稿件已上传成功，但状态库里大量产物停在 `recorded` / `uploading`，清理不触发。
 
@@ -347,11 +339,13 @@ DMR/state/
 
 旧日志 `'source': 'twitchpros-yrvz72-0'` + `Unknown target twitchpros-yrvz72-0.` 与状态库时间线（18:47 那批全卡 `uploading`、升级后 19:49 起出现 `cleaned`）完全吻合。
 
-**`replay/` 前缀的实际作用**：核实后确认**没有作用** —— 只有 `engine.pipeSend` 解析它；`replaytask.py` 判断后仍用裸 `event` 查表；赋给 `source` 的前缀全库无人解析。它只是命名空间仪式，而"同一件事三种写法 + 无统一自检"正是事故成因。
+**最终修法（已彻底去掉 `replay/` 前缀）**：在 `engine.py`、`replaytask.py` 与各下载器（`stream_downloader.py`、`sync_stream_downloader.py`、`video_downloader.py`、`virtual_downloader.py`）中全部使用裸 `taskname` 进行收发与路由：
+1. `DMREngine._resolve_target()` 按 `engine` → 插件名（保留标识优先于同名任务）→ 裸任务名 → unknown 的顺序分发，支持任务名中含 `/`；
+2. `DMREngine.add_task()` / `del_task()` 校验并拦截保留名或重复注册；
+3. `Unknown target` 日志带上 `source`/`event` 便于排障；
+4. `DanmakuRender.check_config_update()` 热更新创建/重载 `ReplayTask` 时同步通过 `_with_state_repo()` 注入 `state_repo`。
 
-**修法（选项 A）**：`engine.py` 新增 `_resolve_target()`，按 `engine` → `replay/<name>` → 插件名 → **裸任务名** → unknown 的顺序解析。要点：① **裸任务名即可路由**（消除对前缀约定的依赖）；② `replay/` 按前缀剥离而非 `split('/')[1]`，任务名含 `/` 不再被截断；③ 插件名作为保留标识**优先于同名任务**；④ `Unknown target` 日志带上 `source`/`event` 便于定位。
-
-**回归测试 7 个**（`test_engine.py::TestBareTasknameRouting`），并做端到端复刻：uploader 以裸任务名回包时，产物状态 `uploading → uploaded`（修复前该消息被丢弃）。
+**回归测试**：`test_engine.py`、`test_events.py` 已全部转正移除 `expectedFailure`，覆盖裸任务名路由、含 `/` 任务名、热更新注入及 `uploader` 回包驱动完整状态流转。
 
 ### 8.0.3 恢复重驱动：重启后继续处理未完成的产物（已完成）
 
@@ -380,13 +374,13 @@ DMR/state/
 
 按用户判断：时长探测失败说明**文件坏了、不用恢复**；且判定**不应依赖 ffprobe**。
 
-**规则**（`DMR/state/resume.py::is_recovered_file_usable`）：
+**规则**（`DMR/state/resume.py::is_recovered_file_usable` & `DMR/state/reconciler.py::_is_valid`）：
 1. 文件名以 `[正在录制]` 开头 —— 分段式引擎写出中间名，说明确实开始录了；已改名的文件同样正常
-2. 文件大小 ≥ `recovery.min_valid_size_mb`（默认 **30MB**）—— 读一次 `stat` 即可，不解析容器
+2. 文件大小 ≥ `recovery.min_valid_size_mb`（默认 **50MB**）—— 读一次 `stat` 即可，不解析容器
 
 **上传长度门槛同步改**（`liveevents._passes_length_gate`，实时与非实时共用）：时长已知按 `min_length`；时长**未知或为 0** 时改用文件大小判断 —— 否则恢复出的产物永远传不上去。
 
-**阈值只有一项**：`recovery.min_valid_size_mb`（默认 **30MB**）同时服务"启动对账校验中断产物"与"恢复时判定是否值得处理"—— 两者都在回答"是否已录到实质内容"，必须一致（早期曾误拆成两个配置名，属重复配置）。
+**默认不依赖 ffprobe**：`recovery.min_valid_duration` 默认改为 `0`（仅当显式配置 `> 0` 时才调用 ffprobe 校验，且探测返回 `<= 0` 的 `-1` 哨兵值统一按未知处理）；`recovery.min_valid_size_mb`（默认 **50MB**）同时服务"启动对账校验中断产物"与"恢复时判定是否值得处理"—— 两者都在回答"是否已录到实质内容"，必须一致。
 
 **顺带修掉**：① `FFprobe.get_duration` 失败返回 `-1` 哨兵值被当成真实时长；② 时长未知直接比较导致 `TypeError` 中断整批恢复；③ 载荷 `title=None` 被渲染成字符串 `"None"` 写进文件名（现回落场次标题）。
 
@@ -456,19 +450,19 @@ DMR/state/
 
 **观察到的现象（非缺陷）**：实际录得 5 段而非 3 段（停止指令在 19:25 才发出，300 秒边界内又切出 2 段）；`dm_video` 的分段序号与 `src_video` 不对齐（渲染侧独立编号，按各自主键处理，不影响功能）；`biliuprs` 在无终端环境下因需扫码登录而失败（既有问题，由 `biliwebapi` 兜底）；`clean_args` 只配 `src_video`，故弹幕版 mp4 按配置保留。
 
-### 8.1 模块级测试基座（P0 已完成）
+### 8.1 模块级测试基座（已完成，515 用例全绿）
 
 仓库现在有可运行的模块级测试，不再只能跑全流程：
 
 ```powershell
 python -B -m unittest discover -s unit_tests -t .
-# → Ran 437 tests ... OK (expected failures=5)
+# → Ran 515 tests ... OK
 ```
 
-- **零新增依赖**：只用标准库 `unittest`（本机未安装 pytest）。装了 pytest 后同一批用例也能直接收集。
-- **不需要网络 / 磁盘 / 子进程**：全部用例合计约 4.4 秒。
+- **零新增依赖**：只用标准库 `unittest`（本机未安装 pytest，且已移除 `test_downloader_memory.py` 的 `psutil` 依赖），并默认禁止缺失工具触发交互下载，离线可跑全量测试。
+- **不需要网络 / 真实直播 / 外部工具**：除有意检验管道内存契约的子进程测速用例外，其余均基于 fakes/tempdir，全部 515 个用例合计约 34 秒。
 - 测试替身：`FakeClock`、`FakeEventBus`、`InMemoryArtifactRepo`、`RecordingSubprocessRunner`、`drain_queue()`。
-- 5 个 `expectedFailure` 精确对应尚未修复的已确认缺陷（B5 三例、B7.3 两例）；修复后会转为 `unexpected success` 报错，提醒去掉标记。
+- 此前 5 个 `expectedFailure`（B5、B7.3）已全部修复并移除标记。
 - 覆盖范围：`liveevents` 状态机（上传筛选、清理记账、产物语义、内存释放）、`ReplayTask` 事件路由与注册规则、`DMREngine` 启动路径与目标分发。
 - ⚠️ **目录名必须是 `unit_tests/`，不能叫 `tests/`**：根 `.gitignore` 第 5 行 `/test**` 会匹配到 `tests/`，使测试对 git 不可见且会被 `git clean` 删除（已实测）。
 

@@ -34,7 +34,7 @@ def _output_tempfile(filename=None, dir=None):
     return tempfile.TemporaryFile()
 
 
-def run_and_capture_output(cmd:list, timeout:float=None, wait:bool=True,
+def run_and_capture_output(cmd:list, timeout:float=None,
                            decode:bool=True, filename:str=None, **kwargs) -> tuple:
     """执行子进程并返回 ``(合并输出, 退出码)``，不占内存也不死锁。
 
@@ -47,18 +47,14 @@ def run_and_capture_output(cmd:list, timeout:float=None, wait:bool=True,
        让每个子进程额外预留上百 MB 的缓冲内存。
 
     改成把输出重定向到**临时文件**后，子进程写文件不会被阻塞，``communicate()``
-    负责收尾与回收，最后从文件读回字符串。
+    负责收尾与回收，最后从文件读回字符串。异步启动且不捕获输出请使用
+    :meth:`runcmd.runcmd` (``wait=False``)。
 
     :returns: ``(output, returncode)``。超时时进程被强杀，退出码为平台相关的
         非 0 值（Windows 上为 1），调用方的 ``returncode != 0`` 判定仍然成立。
-    :param wait: 是否等待子进程结束（``False`` 时返回 ``('', None)``）。
     :param decode: 是否把输出解码为 ``str``。原调用方都会 ``.decode()``，
         保持 True 以避免下游对 bytes 调用 ``.lower()`` 这类隐蔽错误。
     """
-    if not wait:
-        subprocess.Popen([str(x) for x in cmd], **kwargs)
-        return '', None
-
     with _output_tempfile(filename=filename) as logfile:
         proc = subprocess.Popen(
             [str(x) for x in cmd],

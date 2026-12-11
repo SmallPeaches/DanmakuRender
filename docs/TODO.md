@@ -19,8 +19,9 @@
 这批改动位于 `DMR/LiveAPI/danmaku/bilibili.py`、`DMR/LiveAPI/douyu.py`，
 属他人/既有进行中的工作。其中 **A4、A5 已修复**（见 CHANGELOG），其余待处理。
 
-### A1. B站弹幕：`uid` 解析后未使用 — 功能未生效
+### A1. B站弹幕：`uid` 解析后未使用 — 功能未生效（暂缓处理）
 - **位置**：`DMR/LiveAPI/danmaku/bilibili.py:30-38`（解析）、`:60-68`（构造 WS 注册包）
+- **说明**：`bili_dm_cookies` 为尚未完成的新功能预留——传入 cookies 才能获取详细的弹幕发送者名称；本次保留工作区 WIP 不改，待后续专项一并完善。
 - **现象**：`uid = cookies.get('DedeUserID', 0)` 被赋值后，payload 里仍是 `"uid": 0` 硬编码，后续无任何使用。
 - **根因**：payload 字面量未替换为变量。
 - **建议**：把 payload 的 `uid` 改为解析出的值（`DedeUserID` 是 str，需转 int）；`bili_dm_cookies` 为空时保持 `0`，确保匿名路径行为不变。
@@ -68,19 +69,11 @@
 - **建议**：合并为一个 session。
 - **优先级**：轻微（资源浪费）。
 
-### B4. `WebService.stop()` 为死代码
-- **位置**：`DMR/WebService/__init__.py:30-32`，`stop()` 首行即 `return`。
-- **建议**：实现真正的停止逻辑，或删除不可达语句。
-- **优先级**：低。
+### B4. `WebService.stop()` 为死代码 ★**已修复**
+- 已移除 `DMR/WebService/__init__.py` 首行多余 `return`，改用 `hasattr(self.web_api, 'stop')` 安全调用（细节见 [维护记录](maintainer-log.md) 第 12 节）。
 
-### B5. `DMREngine.start()` 非幂等，循环解包必然失败（潜伏缺陷）★真实缺陷
-- **位置**：`DMR/engine.py:69-73`（插件循环）、`:75-80`（任务循环）
-- **现象**：`for name, plugin in self.plugin_dict.values():` 每次迭代产出**单个 dict**（含 `class/config/send_queue/status` 四个键），解包成 2 个名字必然抛 `ValueError: too many values to unpack (expected 2)`。下一行 `self.plugin_dict['name']['status'] = 1` 同样是笔误（写死字符串 `'name'`，应为循环变量）。
-- **为什么现在不爆炸**：`DMR/__init__.py` 先调用 `engine.start()`，此刻两个 dict 还是空的，循环不执行；插件与任务随后由 `add_plugin()` / `add_task()` 各自 `start()`。
-- **已实测**：按 `main.py` 真实顺序调用 `dmr.start()` → 正常；在已注册插件后再调一次 `engine.start()` → 立即 `ValueError`。
-- **影响**：任何"重复调用 `engine.start()`"的场景（WebUI 重启引擎、异常恢复、以后重构为"先 add 后 start"）都会直接崩溃。
-- **建议**：改为 `.items()`，并把 `self.xxx_dict['name']['status']` 改为 `self.xxx_dict[name]['status']`。**注意**：`add_plugin` 已在 `stoped == False` 时自己 start 过，`status` 判断可避免重复启动——需连带确认，不能盲改。
-- **优先级**：低（当前不触发），但属真实缺陷；改前需先明确启动顺序契约。
+### B5. `DMREngine.start()` 非幂等 ★**已修复**
+- 已修正 `DMR/engine.py` 为 `.items()` 迭代并按 `[name]` 更新状态，对应 3 个 `expectedFailure` 用例均已转正通过。
 
 ### B6. `__pycache__` 中 `.pyc` 无法写入（环境）
 - **现象**：`python -m compileall` 报 `PermissionError: ... .pyc.NNNN`（目录 ACL 无当前用户写权限）。
@@ -91,19 +84,12 @@
 
 ## 3. Task 层（`DMR/Task/`）逻辑问题
 
-### B7.3 事件系统：死代码 + 语义与 `source` 强耦合
-- **位置**：`DMR/Task/replaytask.py:20-23`、`:30-71`；`DMR/Task/liveevents.py:14-29`
-- **实测**：
-  - `add_event` 两次注册同一事件，handler 数仍是 **1**：`replaytask.py:21-22` 先 `append`，紧接着第 23 行**无条件覆盖** `self._event_dict[event] = [trigger]`，append 结果被丢弃（死分支）。
-  - 若 `event_dict` 的值是 `list`，会得到**嵌套 list**，回放时 `func(msg)` 直接 `TypeError`。**今天不炸**仅因为 `liveevents.event_dict` 每个值都是单个 bound method。
-- **语义耦合**：分发键是 `msg.source + '/' + msg.event`，而 `liveevents` 的键写作 `'downloader/livestart'`、`'render/end'`。这意味着**事件名必须与发送方的 `source` 字符串完全一致**——改任一侧都会静默降级到 `default`（只打一行日志）。实际已存在不一致：`'render/error'`、`'uploader/error'`、`'cleaner/error'` 三个键**不可达**，因为对方实际发的是 `event='error'`，只有 `xxx/end` 能命中。
-- **返回值处理重复**：`ret_msgs` 的处理逻辑在 `replaytask.py:39-48` 与 `:54-63` 完全重复两遍。
-- **建议**：事件名集中为常量/枚举，显式声明 `(source, event) -> handler`；抽出 `_dispatch(funcs, msg)`；删掉 `add_event` 的覆盖分支或明确其"替换"语义。
+### B7.3 事件系统注册与 `error` 键修复 ★**已修复**
+- 已修复 `ReplayTask.add_event` 覆写问题与 `list` 值嵌套问题，`event_dict` 补全 `render/error`、`uploader/error`、`cleaner/end`、`cleaner/error`；已移除 `expectedFailure` 标记并通过全量验证。
+- **后续演进**：仍可将事件名常量化/枚举化并归入 P2–P3 架构重构。
 
-### B7.4 清理链路缺少完成回调
-- **位置**：`DMR/Task/liveevents.py`（`onCleanEnd` 只在 `baseevents.py:55` 有空实现）、`:26-27` 把 `cleaner/end`/`cleaner/error` 指向 `defaultEvent`
-- **现象**：`Cleaner` 完成后会发 `end`/`error` 消息，但 `LiveEvents` 未注册处理，回复被丢弃；清理的 `request_id` 也从未加入任何 `wait` 列表，因此**无法得知清理是否成功**。
-- **附**：`_check_for_clean` 只被 `onUploadEnd` 调用，所以 `auto_clean=True` + `auto_upload=False` 时清理**完全不会执行**，而 `_free_state_memory` 仍以 `'cleaned'` 为 `final_status`。
+### B7.4 清理完成回调与非上传自动清理 ★**已修复**
+- 已新增 `onCleanEnd`、`onCleanError`、`onRenderError`、`onUploadError` 回调并持久化 `ArtifactState.ERROR`；非上传场景（`auto_upload=False, auto_clean=True`）现已支持在分段结束/直播结束/恢复重驱动时自动清理 `'ready'` 产物，并具备下游 `'rendering'` 保护。
 
 ### B7.5 状态机为隐式、分散、无类型
 - **位置**：`liveevents.py` 全篇，核心结构 `state_dict[group_id][idx][vtype]['status'|'file'|'wait']`
@@ -211,7 +197,7 @@ artifacts:
 - [x] `DMR/**/__pycache__` 的 `.pyc` 写入被拒 —— 一律使用 `python -B` / `PYTHONDONTWRITEBYTECODE=1` 运行。
 - [x] `DMR/state/` 下部分文件对**脚本写入**受限（`PermissionError`），需用编辑工具修改。
 - [x] 删除/移动已存在目录可能被沙箱拦截，需要一次性完整权限批准。
-- [x] 测试目录命名为 `unit_tests/`（非 `tests/`）：`.gitignore` 的 `/test**` 会忽略后者。
+- [x] 测试目录命名为 `unit_tests/`（非 `tests/`）：`.gitignore` 的 `/test**` 会忽略后者；`test_downloader_memory.py` 已移除 `psutil` 依赖，测试基座默认设置 `DMR_NO_AUTO_INSTALL=1`，无外网/无 ffmpeg 环境下也可运行全部 515 个单元测试。
 - [x] 目录职责约定：
       - `tools/` —— 仅"调用第三方软件的材料"，外加 `tools` 包本身
         （`check_env.py` 被 `main.py`/`dryrun.py`/`update.py` 引用；

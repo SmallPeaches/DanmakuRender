@@ -24,34 +24,16 @@ class DMREngine():
 
         类型为 ``'task'`` / ``'plugin'`` / ``'engine'`` / ``'unknown'``。
 
-        为什么需要归一化：``target`` 有两种写法在做同一件事 —— 插件名（``uploader``）
-        和任务名（``replay/<taskname>`` 或裸 ``<taskname>``）。上传器回包时会**把消息
-        来源原样当作 target**（``Uploader/__init__.py`` 的 ``target=task['source']``），
-        而来源是否带 ``replay/`` 前缀曾取决于 liveevents 怎么填 —— 一旦没带，消息就会
-        落进 ``else`` 分支被**静默丢弃**：上传明明成功，``onUploadEnd`` 却从不执行，
-        产物状态永远停在 ``uploading``/``recorded``，清理也不再触发。
-
-        因此这里**不再依赖前缀约定**：只要 target 是已知任务名就直接投递，前缀有或
-        没有都能工作。前缀仅作为兼容形式保留。
+        插件名是保留标识，优先于同名任务：否则名为 ``uploader`` 的任务会截走
+        发往上传器的消息。其余已知任务名直接路由到对应任务队列。
         """
         if target == 'engine':
             return 'engine', target
 
-        # 兼容 ``replay/<taskname>``：任务名本身可能含 ``/``，所以按前缀剥离而不是
-        # 取 ``split('/')[1]``（后者会把带斜杠的任务名截断）。
-        if target.startswith('replay/'):
-            candidate = target[len('replay/'):]
-            if candidate in self.task_dict:
-                return 'task', candidate
-            # 前缀存在但任务不在（例如刚被删除）：仍当作任务名上报，便于定位
-            return 'task', candidate
-
-        # 插件名是**保留标识**，优先于同名任务：否则一个叫 "uploader" 的任务会把
-        # 发往上传器的消息截走（原有实现是插件名硬编码匹配，没有这个问题）。
+        # 插件名是**保留标识**，优先于同名任务
         if target in self.plugin_dict:
             return 'plugin', target
 
-        # 裸任务名：这是本次修复的主路径（无前缀即可匹配）
         if target in self.task_dict:
             return 'task', target
 
@@ -101,17 +83,17 @@ class DMREngine():
         self._piperecvprocess.start()
         self.logger.debug('DMR engine started.')
 
-        for name, plugin in self.plugin_dict.values():
+        for name, plugin in self.plugin_dict.items():
             if plugin['status'] == 0:
                 plugin['class'].start()
-                self.plugin_dict['name']['status'] = 1
+                self.plugin_dict[name]['status'] = 1
                 self.logger.debug(f'Plugin {name} started.')
         
-        for name, task in self.task_dict.values():
+        for name, task in self.task_dict.items():
             if task['status'] == 0:
                 task['class'].start()
-                self.task_dict['name']['status'] = 1
-                self.pipeSend(PipeMessage('engine', f'replay/{name}', 'ready'))
+                self.task_dict[name]['status'] = 1
+                self.pipeSend(PipeMessage('engine', name, 'ready'))
                 self.logger.debug(f'Task {name} started.')
 
     def add_plugin(self, name, config):
@@ -152,14 +134,14 @@ class DMREngine():
         }
         if self.stoped == False:
             task.start()
-            self.pipeSend(PipeMessage('engine', f'replay/{taskname}', 'ready'))
+            self.pipeSend(PipeMessage('engine', taskname, 'ready'))
             self.logger.debug(f'Task {taskname} started.')
         else:
             self.logger.debug(f'Task {taskname} created.')
 
     def del_task(self, taskname):
         if taskname in self.task_dict:
-            self.pipeSend(PipeMessage('engine', f'replay/{taskname}', 'exit'))
+            self.pipeSend(PipeMessage('engine', taskname, 'exit'))
             # self.task_dict[taskname]['class'].stop()
             del self.task_dict[taskname]
             self.logger.debug(f'Task {taskname} deleted.')

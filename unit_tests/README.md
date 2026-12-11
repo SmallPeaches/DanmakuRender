@@ -37,33 +37,36 @@ git 无法用 `!` 例外把"已被排除目录里的文件"重新包含进来（
 unit_tests/
 ├── __init__.py           使它成为包，支持 `from unit_tests.support import ...`
 ├── README.md             本文件
-├── support.py            共享基座：路径设置、日志静音、fakes、DMRTestCase
-├── test_liveevents.py    DMR/Task/liveevents.py 的状态机逻辑            (18)
-├── test_events.py        ReplayTask 事件路由 + 事件表注册                (10)
-├── test_engine.py        DMREngine 启动路径与目标分发                    (8)
-├── test_repository.py    DMR/state/repository.py 状态仓储（P1）          (32)
-├── test_state_reconciler.py  DMR/state/reconciler.py 启动对账（P1）      (32)
-├── test_state_init.py    DanmakuRender 与状态库的接线（P1）              (9)
+├── support.py            共享基座：路径设置、日志静音、非交互工具隔离、fakes、DMRTestCase
+├── test_liveevents.py    DMR/Task/liveevents.py 状态机、失败与清理生命周期  (28)
+├── test_events.py        ReplayTask 事件路由 + 事件表注册                (11)
+├── test_engine.py        DMREngine 启动幂等、裸任务名分发与热更新注入      (14)
+├── test_repository.py    DMR/state/repository.py 状态仓储（P1）          (33)
+├── test_state_reconciler.py  DMR/state/reconciler.py 启动对账（P1）      (41)
+├── test_state_init.py    DanmakuRender 与状态库的接线（P1）              (20)
 ├── test_state_migration.py   产物 JSON 载荷与 v1→v2 迁移（P1）           (16)
-├── test_liveevents_state.py  liveevents 与状态库的双写（P1）             (22)
-├── test_stream_downloader_state.py  下载器场次/产物/中断登记（P1）        (10)
+├── test_liveevents_state.py  liveevents 与状态库双写及 ERROR 落库（P1）  (24)
+├── test_state_resume.py  状态恢复、转码/渲染重驱动与长度阈值（P1）       (68)
+├── test_stream_downloader_state.py  下载器场次/产物/中断登记（P1）        (34)
 ├── test_biliwebapi_video.py / test_biliuprs_video.py / test_uploader_group.py
-│                         上传组稿件归属（P1）                 (11/10/15)
-├── test_downloader_memory.py 下载引擎的内存上界与行为等价（F1）          (23)
+│                         上传组稿件归属（P1）                 (16/10/21)
+├── test_downloader_memory.py 下载引擎的内存上界与行为等价（F1）          (28)
 ├── test_xml2ass.py       XML→ASS 弹幕转换与渲染器 XML 兼容（F7）        (28)
 ├── test_virtual_downloader_danmaku.py  虚拟录制/离线渲染的弹幕查找（F7） (16)
-├── test_runcmd_capture.py 输出捕获与 bufsize 清理（F2）                   (12)
+├── test_runcmd_capture.py 输出捕获与 bufsize 清理（F2）                   (11)
 ├── test_ffmpeg_hls_window.py  HLS 行记录与 15 秒存活判定（F8）            (13)
 ├── test_douyu_cookies.py 斗鱼取流 cookies（解析/仅取流携带/登录态取流分支）(23)
 ├── test_biliwebapi_cookies.py 上传前重新读取 B 站 cookies（每次上传刷新）  (9)
 ├── test_bilibili_fmp4_origin.py  B站 fmp4 原画探测（后缀/校验/优先策略/格式）  (35)
 ├── test_stream_downloader_onair.py  Onair 三态处理与引擎/空流兼容          (5)
-└── _mem_flood_child.py   子进程辅助脚本（非测试用例，仅供上面那个文件调用）
+├── test_runtime_fixes.py 单点运行时缺陷与非交互工具检测回归              (6)
+├── test_webapi.py        WebUI 默认回环绑定与配置路径安全校验            (5)
+└── _mem_flood_child.py   子进程辅助脚本（非测试用例，仅供内存测试调用）
 ```
 
 测试文件命名跟随被测模块：`DMR/state/reconciler.py` → `test_state_reconciler.py`。
 
-合计 **472 个用例**，约 33 秒跑完。
+合计 **515 个用例（全部通过，0 个预期失败）**，约 34 秒跑完。
 
 ## 设计约定
 
@@ -92,25 +95,20 @@ unit_tests/
 "已过期"而误报失败。`test_state_reconciler.py` 与 `test_state_init.py` 都显式锚定
 `time.time()`，改动时请勿退回常数。
 
-## `@unittest.expectedFailure` 的含义
+## `@unittest.expectedFailure` 与已修复缺陷记录
 
-标记为 expected failure 的用例，断言的是**正确行为**，因此在缺陷存在期间失败。
-- 套件整体（`OK (expected failures=N)`）仍然是绿的。
-- **缺陷被修复后**，该用例会变成 `unexpected success`，unittest 报 FAILED —— 这是
-  提醒我们回来去掉标记、正式锁定修复的信号。
+本基座用 `@unittest.expectedFailure` 锁定尚未修复的缺陷（缺陷修复后用例会报 `unexpected success`，提醒移除标记）。当前 P0/第一批记录的 8 组历史缺陷**已全部修复并转正通过**，目前无遗留 `expectedFailure`：
 
-## 已记录的缺陷（对应 `TODO.md`）
-
-| 用例 | 缺陷 |
-|---|---|
-| `test_liveevents.TestUploadEmptyCandidates.test_non_realtime_no_candidates_no_raise` | B7.1 `_check_for_upload` 空候选列表 IndexError |
-| `test_liveevents.TestCleanStatusAccounting.test_nonmatching_rule_must_not_mark_cleaned` | B7.2 无条件把状态改成 `cleaned` |
-| `test_liveevents.TestCleanStatusAccounting.test_empty_clean_args_must_not_change_status` | B7.2 同上（`clean_args` 为空） |
-| `test_events.TestEventRegistry.test_add_event_accumulates_handlers` | B7.3 `add_event` 覆盖导致 handler 丢失 |
-| `test_events.TestEventRegistry.test_add_event_with_list_value_does_not_nest` | B7.3 list 值产生嵌套 handler |
-| `test_engine.TestEngineStart.test_start_with_preloaded_plugin_is_not_idempotent` | B7.5 `engine.start()` 循环解包必然失败 |
-| `test_engine.TestEngineStart.test_start_does_not_start_preloaded_plugins_twice` | B7.5 同上（且需避免重复启动） |
-| `test_engine.TestEngineStart.test_start_with_preloaded_plugin_no_unpack_error` | B7.5 同上（等价记录） |
+| 用例 | 对应缺陷 | 当前状态 |
+|---|---|---|
+| `test_liveevents.TestUploadEmptyCandidates.test_non_realtime_no_candidates_no_raise` | B7.1 `_check_for_upload` 空候选列表 IndexError | ✅ 已修复 |
+| `test_liveevents.TestCleanStatusAccounting.test_nonmatching_rule_must_not_mark_cleaned` | B7.2 无条件把状态改成 `cleaned` | ✅ 已修复 |
+| `test_liveevents.TestCleanStatusAccounting.test_empty_clean_args_must_not_change_status` | B7.2 同上（`clean_args` 为空） | ✅ 已修复 |
+| `test_events.TestEventRegistry.test_add_event_accumulates_handlers` | B7.3 `add_event` 覆盖导致 handler 丢失 | ✅ 已修复 |
+| `test_events.TestEventRegistry.test_add_event_with_list_value_does_not_nest` | B7.3 list 值产生嵌套 handler | ✅ 已修复 |
+| `test_engine.TestEngineStart.test_start_with_preloaded_plugin_is_not_idempotent` | B7.5 `engine.start()` 循环解包必然失败 | ✅ 已修复 |
+| `test_engine.TestEngineStart.test_start_does_not_start_preloaded_plugins_twice` | B7.5 同上（且避免重复启动） | ✅ 已修复 |
+| `test_engine.TestEngineStart.test_start_with_preloaded_plugin_no_unpack_error` | B7.5 同上 | ✅ 已修复 |
 
 ## 目录与命名约定
 

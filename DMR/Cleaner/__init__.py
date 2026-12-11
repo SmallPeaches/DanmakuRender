@@ -77,8 +77,9 @@ class Cleaner():
         try:
             method = task['method']
             clean_args = task['args']
-            dst = clean_args.get('dest')
+            dest_template = clean_args.get('dest')
             cleaned_files = []
+            last_dst = dest_template
             for file in task['files']:
                 file:FileInfo
                 if not exists(file.path):
@@ -87,11 +88,13 @@ class Cleaner():
 
                 self.logger.info(f'正在清理文件: {method} {file.path}.')
                 src = abspath(file.path)
+                dst = dest_template
                 if dst and not dst.startswith('*'):
                     dst = abspath(replace_keywords(dst, file, replace_invalid=True))
                     if not exists(dst):
                         self.logger.info(f'目标文件夹 {dst} 不存在，即将自动创建.')
                         os.makedirs(dst)
+                last_dst = dst
                 
                 files = [src]
                 dm_file = file.get('dm_file_id')
@@ -118,7 +121,7 @@ class Cleaner():
                         if wait and p.returncode != 0:
                             raise RuntimeError(f'命令执行失败: {cmds}')
                 
-            self._pipeSend('end', f'清理完成：{method} {cleaned_files} -> {dst}.', target=task['source'], request_id=task['request_id'])
+            self._pipeSend('end', f'清理完成：{method} {cleaned_files} -> {last_dst}.', target=task['source'], request_id=task['request_id'])
         except Exception as e:
             self.logger.exception(e)
             self._pipeSend('error', f'清理错误 {e}.', target=task['source'], request_id=task['request_id'], dtype='Exception', data=e)

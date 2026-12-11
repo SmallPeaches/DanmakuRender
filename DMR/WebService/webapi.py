@@ -16,7 +16,7 @@ class WebApi:
             self,
             pipe:Tuple[queue.Queue, queue.Queue],
             engine=None,
-            host='0.0.0.0',
+            host='127.0.0.1',
             port=5000,
             force_login=True,
             username='admin',
@@ -26,6 +26,7 @@ class WebApi:
         self.send_queue, self.recv_queue = pipe
         self.engine = engine
         self.kwargs = kwargs
+        self.config_dir = kwargs.get('config_dir', 'configs')
         
         # WebAPI Config
         self.host = host
@@ -50,6 +51,24 @@ class WebApi:
                 return redirect(url_for('login', next=request.url))
             return f(*args, **kwargs)
         return decorated_function
+
+    def _resolve_config_path(self, raw_name: str):
+        """安全解析配置目录内的单级文件名，拦截路径穿越及受保护文件。"""
+        if not raw_name or not isinstance(raw_name, str):
+            return None, None, 'Invalid filename.'
+        name = raw_name.strip()
+        if (not name or name in ('.', '..') or '/' in name or '\\' in name
+                or ':' in name or os.path.isabs(name)
+                or name != os.path.basename(name)):
+            return None, None, 'Invalid filename.'
+        lower = name.lower()
+        if lower == 'global.yml' or lower.startswith('example-'):
+            return None, None, '该配置文件不支持通过 WebUI 修改或删除。'
+        base_dir = os.path.realpath(self.config_dir)
+        target_path = os.path.realpath(os.path.join(base_dir, name))
+        if os.path.dirname(target_path) != base_dir:
+            return None, None, 'Invalid filename.'
+        return name, target_path, None
 
     def create_app(self):
         # Silence Flask/Werkzeug non-error logs
@@ -119,7 +138,7 @@ class WebApi:
             configs = []
             # List all configs in configs/ folder (except global.yml maybe, or include it)
             # User said "Edit existing config files (excluding Global.yml)"
-            config_dir = 'configs'
+            config_dir = self.config_dir
             if not os.path.exists(config_dir):
                 os.makedirs(config_dir)
             
@@ -151,12 +170,16 @@ class WebApi:
         @app.route('/config/edit/<filename>', methods=['GET', 'POST'])
         @self.login_required
         def config_edit(filename):
-            config_dir = 'configs'
+            config_dir = self.config_dir
             content = ""
             check_result = None
             
             if filename:
-                filepath = os.path.join(config_dir, filename)
+                safe_name, filepath, err = self._resolve_config_path(filename)
+                if err:
+                    flash(err, 'error')
+                    return redirect(url_for('config_list'))
+                filename = safe_name
                 if not os.path.exists(filepath):
                     flash(f'File {filename} not found.', 'error')
                     return redirect(url_for('config_list'))
@@ -166,11 +189,11 @@ class WebApi:
                         content = f.read()
 
             if request.method == 'POST':
-                content = request.form['content']
+                content = request.form.get('content', '')
                 # Normalize line endings to avoid triple spacing (CRLF -> LF)
                 content = content.replace('\r\n', '\n')
-                action = request.form['action']
-                new_filename = request.form.get('new_filename', filename)
+                action = request.form.get('action', '')
+                new_filename = request.form.get('new_filename') or filename
                 
                 # Validation
                 try:
@@ -182,19 +205,22 @@ class WebApi:
                     check_result = f"YAML Error: {e}"
                 
                 if action == 'save':
-                    if filename and filename.startswith('example-'):
-                        flash('示例文件不支持修改。', 'error')
-                        return redirect(url_for('config_list'))
-                    
                     if valid:
+                        if not new_filename:
+                            flash('Invalid filename.', 'error')
+                            return redirect(url_for('config_list'))
                         if not new_filename.endswith('.yml'):
-                             new_filename += '.yml'
+                            new_filename += '.yml'
                         
-                        save_path = os.path.join(config_dir, new_filename)
+                        safe_target, save_path, err = self._resolve_config_path(new_filename)
+                        if err:
+                            flash(err, 'error')
+                            return redirect(url_for('config_list'))
                         try:
+                            os.makedirs(config_dir, exist_ok=True)
                             with open(save_path, 'w', encoding='utf-8') as f:
                                 f.write(content)
-                            flash(f'Config {new_filename} saved successfully.', 'success')
+                            flash(f'Config {safe_target} saved successfully.', 'success')
                             return redirect(url_for('config_list'))
                         except Exception as e:
                             flash(f'Error saving file: {e}', 'error')
@@ -206,21 +232,20 @@ class WebApi:
         @app.route('/config/delete/<filename>', methods=['POST'])
         @self.login_required
         def config_delete(filename):
-            config_dir = 'configs'
             if filename:
-                if filename.startswith('example-'):
-                    flash('示例文件不支持删除。', 'error')
+                safe_name, filepath, err = self._resolve_config_path(filename)
+                if err:
+                    flash(err, 'error')
                     return redirect(url_for('config_list'))
                 
-                filepath = os.path.join(config_dir, filename)
                 if os.path.exists(filepath):
                     try:
                         os.remove(filepath)
-                        flash(f'Config {filename} deleted successfully.', 'success')
+                        flash(f'Config {safe_name} deleted successfully.', 'success')
                     except Exception as e:
                         flash(f'Error deleting file: {e}', 'error')
                 else:
-                    flash(f'File {filename} not found.', 'error')
+                    flash(f'File {safe_name} not found.', 'error')
             return redirect(url_for('config_list'))
 
         @app.route('/api/failed_uploads/retry/<uuid>', methods=['POST'])

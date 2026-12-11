@@ -871,8 +871,8 @@ webservice_kernel_args:
   web_api: True
   # 服务端口
   port: 5000
-  # 绑定地址
-  host: '0.0.0.0'
+  # 绑定地址（默认仅本机回环访问；如需局域网或远程访问请改为 '0.0.0.0'）
+  host: '127.0.0.1'
   # 是否强制登录
   force_login: True
   # 管理员用户名
@@ -1052,4 +1052,4 @@ advanced_video_args:
 
 ### WebUI可视化操作(webservice_kernel_args)
 **注意：此功能正在测试，默认为关**      
-由[haha252](https://github.com/haha252)开发的WebUI界面([#522](https://github.com/SmallPeaches/DanmakuRender/pull/522))，需要启用此功能需要设置`dmr_engine_args.enabled_plugins`包含`webservice`，且`webservice_kernel_args.web_api=True`。在启用此功能后，可以通过浏览器访问`<IP>:<Port>`（默认`localhost:5000`）可视化编辑配置文件。       
+由[haha252](https://github.com/haha252)开发的WebUI界面([#522](https://github.com/SmallPeaches/DanmakuRender/pull/522))，需要启用此功能需要设置`dmr_engine_args.enabled_plugins`包含`webservice`，且`webservice_kernel_args.web_api=True`。在启用此功能后，默认绑定`127.0.0.1:5000`（仅本机访问），可以通过浏览器访问`http://127.0.0.1:5000`（或修改`host`后访问`<IP>:<Port>`）可视化编辑任务配置文件。       

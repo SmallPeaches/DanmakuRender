@@ -44,7 +44,7 @@ class VirtualDownloaderTask:
 
     def _pipeSend(self, event, msg, target=None, dtype=None, data=None, **kwargs):
         if self.send_queue:
-            target = target if target else f'replay/{self.taskname}'
+            target = target if target else self.taskname
             msg = PipeMessage(
                 source='downloader',
                 target=target,
@@ -145,7 +145,7 @@ class VirtualDownloaderTask:
                 shutil.copy2(file_path, output_file)
                 video_info.path = output_file
 
-            self._pipeSend(event='livesegment', msg=f'视频分段 {video_info.path} 录制完成.', target=f'replay/{self.taskname}', dtype='VideoInfo', data=video_info)
+            self._pipeSend(event='livesegment', msg=f'视频分段 {video_info.path} 录制完成.', target=self.taskname, dtype='VideoInfo', data=video_info)
             self.sess_videos.append(video_info)
 
     def fake_onair(self):

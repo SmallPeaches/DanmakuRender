@@ -138,7 +138,7 @@ class SyncStreamDownloadTask(StreamDownloadTask):
             group_id = replace_keywords(group_id, video_info)
             video_info.upload_group_id = group_id
 
-        self._pipeSend(event='livesegment', msg=f'同步下载P{self.segment_id}: {video_info.title}开始.', target=f'replay/{self.taskname}', dtype='VideoInfo', data=video_info)
+        self._pipeSend(event='livesegment', msg=f'同步下载P{self.segment_id}: {video_info.title}开始.', target=self.taskname, dtype='VideoInfo', data=video_info)
         new_room_info = retry_safe(self.liveapi.GetRoomInfo)
         if new_room_info:
             self.room_info = new_room_info

@@ -47,9 +47,9 @@ class _StateCase(DMRTestCase):
     def path(self, name: str) -> str:
         return os.path.join(self.tmpdir, name)
 
-    #: 测试用文件大小：要高于 recovery.min_valid_size_mb 默认值（30MB），
+    #: 测试用文件大小：要高于 recovery.min_valid_size_mb 默认值（50MB），
     #: 这样"大小达标"这一条才成立（判定规则见 is_recovered_file_usable）
-    FILE_MB = 40.0
+    FILE_MB = 60.0
 
     def write(self, name: str, size_mb: float = None) -> str:
         p = self.path(name)
@@ -546,7 +546,7 @@ class TestIntermediateRename(_StateCase):
         info = None
         if payload:
             info = {"path": path, "title": "直播标题", "duration": 600.0,
-                    # 大小要高于 min_valid_size_mb（默认 30MB），否则会因"太小"被跳过
+                    # 大小要高于 min_valid_size_mb（默认 50MB），否则会因"太小"被跳过
                     "size": int(self.FILE_MB * MB), "resolution": [1920, 1080],
                     "ctime": "2026-10-05T16:50:16",
                     "streamer": {"name": "Korooon", "platform": "twitch"},
@@ -739,6 +739,15 @@ class TestUsableFileRule(DMRTestCase):
         self.assertTrue(is_recovered_file_usable(path, min_size_mb=10))
         self.assertFalse(is_recovered_file_usable(path, min_size_mb=100))
 
+    def test_default_threshold_is_50mb(self):
+        from DMR.state import is_recovered_file_usable
+
+        small = self.write("[正在录制]small-Part000.mkv", 45)
+        large = self.write("[正在录制]large-Part000.mkv", 55)
+
+        self.assertFalse(is_recovered_file_usable(small))
+        self.assertTrue(is_recovered_file_usable(large))
+
 
 class TestUnusableFile(_StateCase):
     """不满足恢复条件的产物（太小/不存在）不恢复，且不无限重试。"""
@@ -812,9 +821,9 @@ class TestUnusableFile(_StateCase):
     def test_big_enough_file_is_uploaded_without_duration(self):
         """**核心回归**：时长未知但大小达标 → 视为正常并上传（不依赖 ffprobe）。"""
         self.make_session()
-        path = self.write("[正在录制]korooonx-Part000-abc.mkv", size_mb=40)
+        path = self.write("[正在录制]korooonx-Part000-abc.mkv", size_mb=60)
         artifact = self.make_artifact(ArtifactState.RECORDED, path=path,
-                                      duration=None, size=int(40 * MB))
+                                      duration=None, size=int(60 * MB))
 
         messages = self.upload_events().resume_recovered(self.actions(artifact))
 
@@ -904,7 +913,7 @@ class TestLengthGate(_StateCase):
             events.config["recovery"] = recovery
         return events
 
-    def video(self, *, duration=None, size=None, exists=True, mb=40):
+    def video(self, *, duration=None, size=None, exists=True, mb=60):
         path = self.write("a.mkv", size_mb=mb) if exists else self.path("ghost.mkv")
         v = self.make_video_info(path=path)
         v.duration = duration
@@ -930,7 +939,7 @@ class TestLengthGate(_StateCase):
         events = self.make_events()
 
         self.assertFalse(events._passes_length_gate(
-            self.video(duration=None, mb=5), 120, {}))
+            self.video(duration=None, mb=40), 120, {}))
 
     def test_unknown_duration_missing_file_is_rejected(self):
         events = self.make_events()
@@ -950,7 +959,7 @@ class TestLengthGate(_StateCase):
         """时长为 0 属于"元信息没写上"，按未知处理而非"时长 0 秒"。"""
         events = self.make_events()
 
-        self.assertTrue(events._passes_length_gate(self.video(duration=0, mb=40),
+        self.assertTrue(events._passes_length_gate(self.video(duration=0, mb=60),
                                                    120, {}))
 
     def test_does_not_raise_on_unknown_duration(self):
@@ -961,6 +970,122 @@ class TestLengthGate(_StateCase):
             events._passes_length_gate(self.video(duration=None), 120, {})
         except TypeError as exc:  # pragma: no cover - 失败时给出明确信息
             self.fail(f"时长未知不应抛 TypeError：{exc}")
+
+
+class TestResumeRenderAndTranscode(_StateCase):
+    """恢复重驱动应覆盖未完成的转码/弹幕渲染与非上传清理。"""
+
+    def _actions(self, *artifacts):
+        from DMR.state import ResumableAction
+
+        return [ResumableAction(
+            artifact_id=a.artifact_id, taskname="mytask",
+            session_id=a.session_id, segment_idx=a.segment_idx,
+            kind=str(a.kind), state=str(a.state), path=a.path,
+            reason="rendered" if a.state is ArtifactState.RENDERED else "unprocessed",
+        ) for a in artifacts]
+
+    def test_resume_dispatches_dmrender_when_auto_render_enabled(self):
+        self.make_session()
+        ass_path = self.write("seg1.ass", size_mb=0.01)
+        src = self.make_artifact(ArtifactState.RECORDED, danmaku_path=ass_path)
+        events = self.make_live_events(
+            common_event_args={"auto_render": True, "auto_upload": True,
+                               "auto_clean": False, "auto_transcode": False},
+            render_args={"dmrender": {"format": "mp4"}},
+            upload_args={"dm_video": [{
+                "engine": "biliwebapi", "target": "bilibili",
+                "account": "main", "realtime": True, "min_length": 10,
+            }]},
+        )
+        events.state_repo = self.repo
+
+        msgs = events.resume_recovered(self._actions(src))
+
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].target, "render")
+        self.assertEqual(msgs[0].data["mode"], "dmrender")
+        self.assertEqual(events.state_dict["sess-1"][0]["dm_video"]["status"], "rendering")
+        self.assertEqual(self.repo.get_artifact("sess-1:dm_video:1").state,
+                         ArtifactState.RENDERING)
+
+    def test_resume_skips_dmrender_when_danmaku_missing(self):
+        self.make_session()
+        src = self.make_artifact(ArtifactState.RECORDED,
+                                 danmaku_path=self.path("missing.ass"))
+        events = self.make_live_events(
+            common_event_args={"auto_render": True, "auto_upload": False,
+                               "auto_clean": False, "auto_transcode": False},
+            render_args={"dmrender": {"format": "mp4"}},
+        )
+        events.state_repo = self.repo
+
+        msgs = events.resume_recovered(self._actions(src))
+
+        self.assertEqual(msgs, [])
+
+    def test_resume_dispatches_transcode_when_source_not_yet_rendered(self):
+        self.make_session()
+        raw = self.write("raw.flv")
+        pre = self.make_artifact(ArtifactState.RECORDED, kind=ArtifactKind.SOURCE_PRE, path=raw)
+        placeholder = self.make_artifact(ArtifactState.RECORDED, kind=ArtifactKind.SOURCE, path=raw)
+        events = self.make_live_events(
+            common_event_args={"auto_render": False, "auto_upload": True,
+                               "auto_clean": False, "auto_transcode": True},
+            render_args={"transcode": {"format": "mp4"}},
+            upload_args={"src_video": [{
+                "engine": "biliwebapi", "target": "bilibili",
+                "account": "main", "realtime": True, "min_length": 10,
+            }]},
+        )
+        events.state_repo = self.repo
+
+        msgs = events.resume_recovered(self._actions(pre, placeholder))
+
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].target, "render")
+        self.assertEqual(msgs[0].data["mode"], "transcode")
+        self.assertEqual(events.state_dict["sess-1"][0]["src_video"]["status"], "rendering")
+
+    def test_resume_does_not_retranscode_already_rendered_source(self):
+        self.make_session()
+        pre = self.make_artifact(ArtifactState.RECORDED, kind=ArtifactKind.SOURCE_PRE,
+                                 path=self.write("raw.flv"))
+        transcoded = self.make_artifact(ArtifactState.RENDERED, kind=ArtifactKind.SOURCE,
+                                        path=self.write("transcoded.mp4"))
+        events = self.make_live_events(
+            common_event_args={"auto_render": False, "auto_upload": True,
+                               "auto_clean": False, "auto_transcode": True},
+            render_args={"transcode": {"format": "mp4"}},
+            upload_args={"src_video": [{
+                "engine": "biliwebapi", "target": "bilibili",
+                "account": "main", "realtime": True, "min_length": 10,
+            }]},
+        )
+        events.state_repo = self.repo
+
+        msgs = events.resume_recovered(self._actions(pre, transcoded))
+
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].target, "uploader")
+        self.assertEqual(msgs[0].data["files"][0].path, transcoded.path)
+
+    def test_resume_auto_clean_without_upload(self):
+        self.make_session()
+        src = self.make_artifact(ArtifactState.RECORDED)
+        events = self.make_live_events(
+            common_event_args={"auto_render": False, "auto_upload": False,
+                               "auto_clean": True, "auto_transcode": False},
+            clean_args={"src_video": [{"method": "delete", "delay": 0}]},
+        )
+        events.state_repo = self.repo
+
+        msgs = events.resume_recovered(self._actions(src))
+
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].target, "cleaner")
+        self.assertEqual(self.repo.get_artifact(src.artifact_id).state,
+                         ArtifactState.CLEANED)
 
 
 if __name__ == "__main__":

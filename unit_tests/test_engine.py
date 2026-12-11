@@ -72,46 +72,48 @@ class TestEngineStart(DMRTestCase):
         self.assertFalse(engine.stoped)
         self.assertIsNotNone(engine.recv_queue)
 
-    @unittest.expectedFailure
     def test_start_with_preloaded_plugin_is_not_idempotent(self):
-        """已注册插件后再调 ``start()`` 不应崩溃（B7.5）。
-
-        ``engine.py:69`` 是 ``for name, plugin in self.plugin_dict.values()``，
-        每次迭代产出的是单个 dict（4 个键），解包成 2 个名字必然
-        ``ValueError: too many values to unpack``；下一行
-        ``self.plugin_dict['name']`` 同样是笔误（写死字符串而非循环变量）。
-
-        正确写法应为 ``.items()`` + ``self.plugin_dict[name]['status']``。
-        """
+        """已注册插件后再调 ``start()`` 不应崩溃（B7.5）。"""
         engine = self._make_engine()
         self._register_plugin(engine, "render")
 
-        engine.start()  # 修复后此行应通过
+        engine.start()
 
-    @unittest.expectedFailure
     def test_start_does_not_start_preloaded_plugins_twice(self):
-        """修复 B7.5 时，不要重复启动已经 ``add_plugin`` 启动过的插件。
-
-        ``add_plugin`` 在引擎非停止状态时已经调用过 ``plugin.start()``，并把
-        ``status`` 置为 1；因此 ``start()`` 的循环必须尊重 ``status`` 判断。
-        本用例在上游修复前会因解包异常而失败。
-        """
+        """修复 B7.5 时，不要重复启动已经 ``add_plugin`` 启动过的插件。"""
         engine = self._make_engine()
         plugin = self._register_plugin(engine, "render")
         plugin.start()                          # 模拟 add_plugin 的行为
         engine.plugin_dict["render"]["status"] = 1
 
-        engine.start()                          # 修复后此行应通过
+        engine.start()
 
         self.assertEqual(plugin.started, 1, "status=1 的插件不应被重复启动")
 
-    @unittest.expectedFailure
     def test_start_with_preloaded_plugin_no_unpack_error(self):
-        """与上例等价的缺陷记录（B7.5），断言"不应抛异常"。"""
+        """已注册插件和任务后再调 ``start()`` 不应抛解包异常且应正常就绪（B7.5）。"""
         engine = self._make_engine()
-        self._register_plugin(engine, "render")
+        plugin = self._register_plugin(engine, "render")
+        task_queue = queue.Queue()
+        started_tasks = []
+
+        class FakeTask:
+            def start(self):
+                started_tasks.append("t1")
+
+        engine.task_dict["t1"] = {
+            "class": FakeTask(), "config": {}, "send_queue": task_queue, "status": 0,
+        }
 
         engine.start()
+
+        self.assertEqual(plugin.started, 1)
+        self.assertEqual(engine.plugin_dict["render"]["status"], 1)
+        self.assertEqual(started_tasks, ["t1"])
+        self.assertEqual(engine.task_dict["t1"]["status"], 1)
+        ready_msg = task_queue.get_nowait()
+        self.assertEqual(ready_msg.target, "t1")
+        self.assertEqual(ready_msg.event, "ready")
 
 
 class TestEngineRouting(DMRTestCase):
@@ -143,7 +145,7 @@ class TestEngineRouting(DMRTestCase):
 
         self.assertIs(send_queue.get_nowait(), msg)
 
-    def test_replay_target_routes_to_task_queue(self):
+    def test_task_target_routes_to_task_queue(self):
         from DMR.engine import DMREngine
         from DMR.utils import PipeMessage
 
@@ -154,32 +156,23 @@ class TestEngineRouting(DMRTestCase):
             "class": None, "config": {}, "send_queue": send_queue, "status": 0,
         }
 
-        msg = PipeMessage(source="a", target="replay/t1", event="e")
+        msg = PipeMessage(source="a", target="t1", event="e")
         engine.pipeSend(msg)
 
         self.assertIs(send_queue.get_nowait(), msg)
 
-    def test_replay_target_for_missing_task_does_not_raise(self):
+    def test_missing_task_target_does_not_raise(self):
         from DMR.engine import DMREngine
         from DMR.utils import PipeMessage
 
         engine = DMREngine()
         engine.recv_queue = queue.Queue()
 
-        engine.pipeSend(PipeMessage(source="a", target="replay/missing", event="e"))
+        engine.pipeSend(PipeMessage(source="a", target="missing", event="e"))
 
 
 class TestBareTasknameRouting(DMRTestCase):
-    """**裸任务名必须能路由到任务**（生产事故的回归）。
-
-    事故经过：上传器回包时把消息来源原样当 target（``target=task['source']``），
-    而来源是否带 ``replay/`` 前缀取决于 liveevents 怎么填。旧版本填的是裸任务名，
-    于是 ``target.startswith('replay/')`` 为假 → 消息落进 else 分支被静默丢弃 →
-    ``onUploadEnd`` 从不执行 → 产物永远停在 ``uploading``/``recorded``，
-    清理也不再触发（B站上稿件已上传成功，状态库里却查不到）。
-
-    修复方式：路由不再依赖前缀约定，命中已知任务名即直接投递。
-    """
+    """**裸任务名必须能路由到任务**（已去除 ``replay/`` 前缀）。"""
 
     def _engine_with_task(self, taskname="twitchpros-yrvz72-0"):
         from DMR.engine import DMREngine
@@ -203,29 +196,15 @@ class TestBareTasknameRouting(DMRTestCase):
         self.assertIs(send_queue.get_nowait(), msg,
                       "裸任务名必须投递到该任务（上传完成通知依赖它）")
 
-    def test_prefixed_form_still_works(self):
-        """兼容既有写法：``replay/<taskname>`` 仍应可用。"""
-        from DMR.utils import PipeMessage
-
-        engine, taskname, send_queue = self._engine_with_task()
-
-        msg = PipeMessage(source="a", target=f"replay/{taskname}", event="e")
-        engine.pipeSend(msg)
-
-        self.assertIs(send_queue.get_nowait(), msg)
-
-    def test_taskname_containing_slash_is_not_truncated(self):
-        """任务名本身含 ``/`` 时不能被截断。
-
-        旧实现取 ``target.split('/')[1]``，对 ``replay/a/b`` 只会得到 ``a``。
-        """
+    def test_taskname_containing_slash_routes_without_truncation(self):
+        """任务名本身含 ``/`` 时直接匹配且不能被截断。"""
         from DMR.utils import PipeMessage
 
         engine, taskname, send_queue = self._engine_with_task("group/sub")
 
-        engine.pipeSend(PipeMessage(source="a", target="replay/group/sub", event="e"))
+        engine.pipeSend(PipeMessage(source="a", target="group/sub", event="e"))
 
-        self.assertIs(send_queue.get_nowait().target, "replay/group/sub")
+        self.assertEqual(send_queue.get_nowait().target, "group/sub")
 
     def test_plugin_name_wins_over_same_named_task(self):
         """插件名是保留标识：名为 ``uploader`` 的任务不得截走发往上传器的消息。"""
@@ -241,23 +220,6 @@ class TestBareTasknameRouting(DMRTestCase):
 
         self.assertEqual(plugin_queue.qsize(), 1, "应投递给上传器插件")
         self.assertEqual(engine.task_dict["uploader"]["send_queue"].qsize(), 0)
-
-    def test_missing_task_logs_warning_with_context(self):
-        """任务不存在时应告警并带上 source/event，便于定位发送方。"""
-        from DMR.engine import DMREngine
-        from DMR.utils import PipeMessage
-
-        engine = DMREngine()
-        engine.recv_queue = queue.Queue()
-
-        with self.assertLogs("DMR.engine", level="WARNING") as captured:
-            engine.pipeSend(PipeMessage(source="uploader", target="ghost",
-                                        event="end"))
-
-        output = "\n".join(captured.output)
-        self.assertIn("ghost", output)
-        self.assertIn("uploader", output, "应记录消息来源")
-        self.assertIn("end", output, "应记录事件名")
 
     def test_unknown_target_reports_source_and_event(self):
         from DMR.engine import DMREngine
@@ -285,9 +247,40 @@ class TestBareTasknameRouting(DMRTestCase):
 
         self.assertEqual(engine._resolve_target("engine"), ("engine", "engine"))
         self.assertEqual(engine._resolve_target("t1"), ("task", "t1"))
-        self.assertEqual(engine._resolve_target("replay/t1"), ("task", "t1"))
+        self.assertEqual(engine._resolve_target("replay/t1"), ("unknown", "replay/t1"))
         self.assertEqual(engine._resolve_target("render"), ("plugin", "render"))
         self.assertEqual(engine._resolve_target("nobody"), ("unknown", "nobody"))
+
+
+class TestHotReloadStateRepo(DMRTestCase):
+    """热更新新增或修改任务时，必须注入 ``state_repo``。"""
+
+    def test_check_config_update_injects_state_repo(self):
+        from DMR import DanmakuRender
+        from unittest import mock
+
+        dmr = DanmakuRender.__new__(DanmakuRender)
+        dmr.logger = __import__("logging").getLogger("DMR")
+        dmr.state_repo = object()
+        dmr.engine = mock.Mock()
+        dmr.config = mock.Mock()
+        dmr.config.check_update.return_value = (
+            "tasks",
+            {
+                "new": ["configs/DMR-added.yml"],
+                "deleted": [],
+                "updated": ["configs/DMR-edited.yml"],
+            },
+        )
+        dmr.config.get_replay_config.side_effect = lambda name: {"name": name}
+
+        with mock.patch("DMR.time.sleep"):
+            dmr.check_config_update()
+
+        self.assertEqual(dmr.engine.add_task.call_count, 2)
+        for call in dmr.engine.add_task.call_args_list:
+            _, cfg = call.args
+            self.assertIs(cfg["state_repo"], dmr.state_repo)
 
 
 if __name__ == "__main__":

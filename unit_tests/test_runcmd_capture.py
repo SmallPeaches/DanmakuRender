@@ -139,16 +139,6 @@ class TestRunAndCaptureOutput(DMRTestCase):
         for pattern in patterns:
             self.assertEqual(glob.glob(pattern), [], f'临时文件未清理: {pattern}')
 
-    def test_wait_false_does_not_capture(self):
-        from DMR.utils import run_and_capture_output
-
-        # 用立即退出的命令：本用例只验证"不等待、不捕获"的返回约定，
-        # 留一个 sleeping 子进程会产生 ResourceWarning 并拖慢用例。
-        out, rc = run_and_capture_output(
-            [sys.executable, '-B', '-c', 'pass'], wait=False)
-        self.assertEqual(out, '')
-        self.assertIsNone(rc)
-
     def test_empty_output(self):
         out, rc = self._run('pass')
         self.assertEqual(rc, 0)

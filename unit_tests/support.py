@@ -20,6 +20,9 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+# 单元测试中禁止缺失工具时触发交互式 input() 或联网自动下载
+os.environ.setdefault("DMR_NO_AUTO_INSTALL", "1")
+
 
 def _silence_library_logging() -> None:
     """静音被测代码的日志，避免污染测试输出。

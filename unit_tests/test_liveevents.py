@@ -187,7 +187,7 @@ class TestStaleGroupResultsAreDropped(DMRTestCase):
         from DMR.utils import PipeMessage
 
         return PipeMessage(
-            source="render", target="replay/task", event="end",
+            source="render", target="task", event="end",
             request_id="ccdd8024c25511f1a71ac3aff6dcf76c",
             msg="渲染完成",
             data={"output": self.make_video_info(group_id=group_id)},
@@ -209,7 +209,7 @@ class TestStaleGroupResultsAreDropped(DMRTestCase):
         events = self._events_with_upload()
 
         ret = events.onUploadEnd(PipeMessage(
-            source="uploader", target="replay/task", event="end",
+            source="uploader", target="task", event="end",
             request_id="req-1", msg="上传完成", data={}))
 
         self.assertEqual(ret, [])
@@ -492,6 +492,169 @@ class TestFreeStateMemory(DMRTestCase):
             "g1", events.state_dict,
             "非数值时间戳会因算术得到巨大差值而立即释放整组",
         )
+
+
+class TestErrorAndCleanLifecycle(DMRTestCase):
+    """错误回调、WebUI 重试接续与非上传自动清理链路。"""
+
+    def test_render_error_keeps_wait_for_webui_retry_and_retains_memory(self):
+        from DMR.utils import PipeMessage
+
+        events = self.make_live_events(
+            common_event_args={
+                "auto_render": True, "auto_upload": True,
+                "auto_clean": False, "auto_transcode": False,
+            },
+            render_args={"dmrender": {"format": "mp4"}},
+            upload_args={"dm_video": [{
+                "engine": "biliwebapi", "target": "bilibili",
+                "account": "main", "realtime": True, "min_length": 10,
+            }]},
+        )
+        video = self.make_video_info(duration=600, segment_id=1, group_id="g1")
+        msgs = events.onLiveSegment(PipeMessage(
+            source="downloader", target="testtask", event="livesegment", data=video))
+        req_id = msgs[0].request_id
+
+        events.onRenderError(PipeMessage(
+            source="render", target="testtask", event="error",
+            request_id=req_id, msg="渲染失败", data=RuntimeError("ffmpeg error")))
+
+        slot = events.state_dict["g1"][0]["dm_video"]
+        self.assertEqual(slot["status"], "error")
+        self.assertIn(req_id, slot["wait"], "必须保留 request_id 以接住 WebUI 重试回包")
+
+        # 下播后不应立即释放含 error 的分组，否则 WebUI 重试无法接续
+        events.onLiveEnd(PipeMessage(
+            source="downloader", target="testtask", event="liveend", data="g1"))
+        self.assertIn("g1", events.state_dict)
+
+        # 模拟 WebUI 重试后 render 成功回包，仍沿用原 request_id
+        dm_out = self.make_video_info(duration=600, segment_id=1, group_id="g1",
+                                      dtype="dm_video", path="dm1.mp4")
+        follow_up = events.onRenderEnd(PipeMessage(
+            source="render", target="testtask", event="end",
+            request_id=req_id, msg="渲染完成", data={"output": dm_out}))
+
+        self.assertEqual(slot["status"], "uploading")
+        self.assertEqual(len(follow_up), 1)
+        self.assertEqual(follow_up[0].target, "uploader")
+
+    def test_upload_error_allows_webui_retry_then_clean(self):
+        from DMR.utils import PipeMessage
+
+        events = self.make_live_events(
+            common_event_args={
+                "auto_render": False, "auto_upload": True,
+                "auto_clean": True, "auto_transcode": False,
+            },
+            upload_args={"src_video": [{
+                "engine": "biliwebapi", "target": "bilibili",
+                "account": "main", "realtime": True, "min_length": 10,
+            }]},
+            clean_args={"src_video": [{"method": "delete", "delay": 0}]},
+        )
+        video = self.make_video_info(duration=600, segment_id=1, group_id="g1")
+        msgs = events.onLiveSegment(PipeMessage(
+            source="downloader", target="testtask", event="livesegment", data=video))
+        req_id = msgs[0].request_id
+
+        events.onUploadError(PipeMessage(
+            source="uploader", target="testtask", event="error",
+            request_id=req_id, msg="上传失败", data="network timeout"))
+
+        slot = events.state_dict["g1"][0]["src_video"]
+        self.assertEqual(slot["status"], "error")
+        self.assertIn(req_id, slot["wait"])
+
+        clean_msgs = events.onUploadEnd(PipeMessage(
+            source="uploader", target="testtask", event="end",
+            request_id=req_id, msg="上传完成", data={}))
+        self.assertEqual(len(clean_msgs), 1)
+        self.assertEqual(clean_msgs[0].target, "cleaner")
+        self.assertEqual(slot["status"], "cleaned")
+
+    def test_auto_clean_without_upload_waits_for_rendering_then_cleans(self):
+        from DMR.utils import PipeMessage
+
+        events = self.make_live_events(
+            common_event_args={
+                "auto_render": True, "auto_upload": False,
+                "auto_clean": True, "auto_transcode": False,
+            },
+            render_args={"dmrender": {"format": "mp4"}},
+            clean_args={"src_video": [{"method": "delete", "delay": 0}]},
+        )
+        video = self.make_video_info(duration=600, segment_id=1, group_id="g1")
+        msgs = events.onLiveSegment(PipeMessage(
+            source="downloader", target="testtask", event="livesegment", data=video))
+
+        # 刚分段时 dm_video 还在 rendering，绝对不能提前删 src_video
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].target, "render")
+        self.assertEqual(events.state_dict["g1"][0]["src_video"]["status"], "ready")
+
+        dm_out = self.make_video_info(duration=600, segment_id=1, group_id="g1",
+                                      dtype="dm_video", path="dm1.mp4")
+        clean_msgs = events.onRenderEnd(PipeMessage(
+            source="render", target="testtask", event="end",
+            request_id=msgs[0].request_id, msg="渲染完成", data={"output": dm_out}))
+
+        self.assertEqual(len(clean_msgs), 1)
+        self.assertEqual(clean_msgs[0].target, "cleaner")
+        self.assertEqual(events.state_dict["g1"][0]["src_video"]["status"], "cleaned")
+
+    def test_clean_end_and_error_consume_wait(self):
+        from DMR.utils import PipeMessage
+
+        events = self.make_live_events(
+            common_event_args={
+                "auto_render": False, "auto_upload": True,
+                "auto_clean": True, "auto_transcode": False,
+            },
+            clean_args={"src_video": [{"method": "delete", "delay": 0}]},
+        )
+        s1 = self.blank_state()
+        s1["src_video"].update({"status": "uploaded", "file": self.make_video_info(segment_id=1)})
+        s2 = self.blank_state()
+        s2["src_video"].update({"status": "uploaded", "file": self.make_video_info(segment_id=2)})
+        events.state_dict["g1"] = [s1]
+        events.state_dict["g2"] = [s2]
+
+        # 显式传 group_id 时只清理该组
+        g1_msgs = events._check_for_clean("g1")
+        self.assertEqual(len(g1_msgs), 1)
+        self.assertEqual(events.state_dict["g2"][0]["src_video"]["status"], "uploaded")
+
+        # 不传 group_id 时全量清理
+        g2_msgs = events._check_for_clean()
+        self.assertEqual(len(g2_msgs), 1)
+
+        events.onCleanEnd(PipeMessage(
+            source="cleaner", target="testtask", event="end",
+            request_id=g1_msgs[0].request_id, msg="清理完成"))
+        self.assertEqual(events.state_dict["g1"][0]["src_video"]["wait"], [])
+
+        events.onCleanError(PipeMessage(
+            source="cleaner", target="testtask", event="error",
+            request_id=g2_msgs[0].request_id, msg="清理失败", data="perm denied"))
+        self.assertEqual(events.state_dict["g2"][0]["src_video"]["wait"], [])
+        self.assertEqual(events.state_dict["g2"][0]["src_video"]["status"], "error")
+
+    def test_skipped_slot_does_not_block_free_state_memory(self):
+        events = self.make_live_events(
+            common_event_args={
+                "auto_render": False, "auto_upload": True,
+                "auto_clean": False, "auto_transcode": False,
+            },
+        )
+        state = self.blank_state()
+        state["src_video"]["status"] = "skipped"
+        events.state_dict["g1"] = [state]
+        events.ended_dict["g1"] = self.clock.now()
+
+        events._free_state_memory()
+        self.assertNotIn("g1", events.state_dict)
 
 
 if __name__ == "__main__":

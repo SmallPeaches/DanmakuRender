@@ -240,7 +240,7 @@ class DanmakuRender():
                 for config_path in update_info['new']:
                     taskname = filename_to_taskname(config_path)
                     self.logger.info(f'检测到新任务配置文件: {taskname}，正在添加任务...')
-                    self.engine.add_task(taskname, self.config.get_replay_config(taskname))
+                    self.engine.add_task(taskname, self._with_state_repo(self.config.get_replay_config(taskname)))
                 
                 for config_path in update_info['deleted']:
                     taskname = filename_to_taskname(config_path)
@@ -254,7 +254,7 @@ class DanmakuRender():
                     self.engine.del_task(taskname)
                     time.sleep(5)
                     new_taskname = filename_to_taskname(config_path)
-                    self.engine.add_task(new_taskname, self.config.get_replay_config(new_taskname))
+                    self.engine.add_task(new_taskname, self._with_state_repo(self.config.get_replay_config(new_taskname)))
 
         except Exception as e:
             self.logger.error(f'动态载入配置文件错误:')

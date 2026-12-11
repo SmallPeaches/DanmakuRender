@@ -40,37 +40,12 @@ class DanmakuDownloader():
         self.dm_file_min_time = self.advanced_dm_args.get('dm_file_min_time', 10)
 
         self.dm_filter = dm_filter.copy() if dm_filter else {}
-        try:
-            keywords_filter = dm_filter['keywords']
-            if not keywords_filter:
-                keywords_filter = []
-            elif isinstance(keywords_filter, str):
-                keywords_filter = [keywords_filter]
-            elif isinstance(keywords_filter, list):
-                pass
-            else:
-                raise ValueError('dm_filter.keywords must be a list or str.')
-            keywords_filter = [re.compile(str(x)) for x in keywords_filter]
-            self.dm_filter['keywords'] = keywords_filter
-        except Exception as e:
-            self.logger.warning(f'弹幕屏蔽词{keywords_filter}设置错误:{e}，此功能将不会生效.')
-            self.dm_filter['keywords'] = []
-        
-        try:
-            username_filter = dm_filter['username']
-            if not username_filter:
-                username_filter = []
-            elif isinstance(username_filter, str):
-                username_filter = [username_filter]
-            elif isinstance(username_filter, list):
-                pass
-            else:
-                raise ValueError('dm_filter.username must be a list or str.')
-            username_filter = [re.compile(str(x)) for x in username_filter]
-            self.dm_filter['username'] = username_filter
-        except Exception as e:
-            self.logger.warning(f'用户屏蔽{username_filter}设置错误:{e}，此功能将不会生效.')
-            self.dm_filter['username'] = []
+        self.dm_filter['keywords'] = self._compile_dm_filter(
+            self.dm_filter.get('keywords'), '弹幕屏蔽词'
+        )
+        self.dm_filter['username'] = self._compile_dm_filter(
+            self.dm_filter.get('username'), '用户屏蔽'
+        )
         
         self.kwargs = kwargs
         self.part = 0
@@ -83,6 +58,22 @@ class DanmakuDownloader():
             self.dmwriter = AssWriter(dm_template=self.dm_template, **self.kwargs)
         else:
             raise NotImplementedError(f"unsupported danmaku format {dm_format}")
+
+    def _compile_dm_filter(self, raw_value, label: str) -> list:
+        """将弹幕/用户过滤配置编译为正则列表，非法输入时告警并回退为空列表。"""
+        if not raw_value:
+            return []
+        try:
+            if isinstance(raw_value, str):
+                patterns = [raw_value]
+            elif isinstance(raw_value, list):
+                patterns = raw_value
+            else:
+                raise ValueError(f'{label} must be a list or str.')
+            return [re.compile(str(x)) for x in patterns]
+        except Exception as e:
+            self.logger.warning(f'{label}{raw_value}设置错误:{e}，此功能将不会生效.')
+            return []
 
     def time_fix(self, time_error):
         self.part_start_time -= time_error

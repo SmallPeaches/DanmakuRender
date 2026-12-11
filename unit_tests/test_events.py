@@ -44,7 +44,7 @@ class TestReplayTaskRouting(DMRTestCase):
 
         task, send_queue, recv_queue = self._make_task("mytask")
 
-        recv_queue.put(PipeMessage(source="engine", target="replay/mytask",
+        recv_queue.put(PipeMessage(source="engine", target="mytask",
                                    event="ready"))
         messages = drain_queue(send_queue)
 
@@ -54,8 +54,8 @@ class TestReplayTaskRouting(DMRTestCase):
         self.assertEqual(msg.event, "newtask")
         self.assertEqual(msg.data["taskname"], "mytask")
         self.assertEqual(msg.data["dltype"], "live")
-        # source 会被加上 replay/ 前缀，以便引擎路由回该任务
-        self.assertEqual(msg.source, "replay/mytask")
+        # 去除 replay/ 前缀后，source 即裸任务名
+        self.assertEqual(msg.source, "mytask")
 
     def test_downloader_livestart_is_handled_by_default_event(self):
         """``downloader/livestart`` 注册的是 ``defaultEvent``（只记日志，不回消息）。"""
@@ -63,7 +63,7 @@ class TestReplayTaskRouting(DMRTestCase):
 
         task, send_queue, recv_queue = self._make_task("mytask")
 
-        recv_queue.put(PipeMessage(source="downloader", target="replay/mytask",
+        recv_queue.put(PipeMessage(source="downloader", target="mytask",
                                    event="livestart", msg="直播开始"))
         messages = drain_queue(send_queue, timeout=0.3)
 
@@ -75,9 +75,9 @@ class TestReplayTaskRouting(DMRTestCase):
 
         task, send_queue, recv_queue = self._make_task("mytask")
 
-        recv_queue.put(PipeMessage(source="nobody", target="replay/mytask",
+        recv_queue.put(PipeMessage(source="nobody", target="mytask",
                                    event="something-weird"))
-        recv_queue.put(PipeMessage(source="engine", target="replay/mytask",
+        recv_queue.put(PipeMessage(source="engine", target="mytask",
                                    event="ready"))
         messages = drain_queue(send_queue)
 
@@ -90,20 +90,34 @@ class TestReplayTaskRouting(DMRTestCase):
 
         task, send_queue, recv_queue = self._make_task("mytask")
 
-        recv_queue.put(PipeMessage(source="engine", target="replay/othertask",
+        recv_queue.put(PipeMessage(source="engine", target="othertask",
                                    event="ready"))
-        recv_queue.put(PipeMessage(source="engine", target="replay/mytask",
+        recv_queue.put(PipeMessage(source="engine", target="mytask",
                                    event="ready"))
         messages = drain_queue(send_queue)
 
         self.assertEqual(len(messages), 1, "发给他人的消息不应被本任务处理")
+
+    def test_taskname_with_slash_receives_messages(self):
+        """任务名含 ``/`` 时也能通过真实线程队列正常收发。"""
+        from DMR.utils import PipeMessage
+
+        task, send_queue, recv_queue = self._make_task("group/sub")
+
+        recv_queue.put(PipeMessage(source="engine", target="group/sub",
+                                   event="ready"))
+        messages = drain_queue(send_queue)
+
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].source, "group/sub")
+        self.assertEqual(messages[0].data["taskname"], "group/sub")
 
     def test_exit_event_stops_task(self):
         from DMR.utils import PipeMessage
 
         task, send_queue, recv_queue = self._make_task("mytask")
 
-        recv_queue.put(PipeMessage(source="engine", target="replay/mytask",
+        recv_queue.put(PipeMessage(source="engine", target="mytask",
                                    event="exit"))
         messages = drain_queue(send_queue)
 
@@ -172,12 +186,8 @@ class TestEventRegistry(DMRTestCase):
         self.assertIn("ready", events.event_dict)
         self.assertNotIn("engine/ready", events.event_dict)
 
-    @unittest.expectedFailure
     def test_add_event_accumulates_handlers(self):
-        """同一事件注册两个 handler 时都应被保留（B7.3）。
-
-        ``replaytask.py:21-23`` 先 ``append`` 又无条件覆盖，导致只留最后一个。
-        """
+        """同一事件注册两个 handler 时都应被保留（B7.3）。"""
         task = self._registry()
 
         def first(_msg):
@@ -191,15 +201,8 @@ class TestEventRegistry(DMRTestCase):
 
         self.assertEqual(len(task._event_dict["render/end"]), 2)
 
-    @unittest.expectedFailure
     def test_add_event_with_list_value_does_not_nest(self):
-        """``event_dict`` 值为 list 时不应产生嵌套结构（B7.3 的另一面）。
-
-        ``replaytask.py:78-82`` 会先对 list 的每个元素 ``add_event``，再把整个
-        list 也 ``add_event`` 一次，于是末元素变成 list-of-list，回放时
-        ``func(msg)`` 直接 TypeError。当前不触发仅因为 ``liveevents.event_dict``
-        的值都是单个 bound method。
-        """
+        """``event_dict`` 值为 list 时不应产生嵌套结构（B7.3 的另一面）。"""
         task = self._registry()
 
         def first(_msg):
@@ -208,7 +211,6 @@ class TestEventRegistry(DMRTestCase):
         def second(_msg):
             return None
 
-        # 复刻 replaytask.start() 对 list 值的处理方式
         for func in (first, second):
             task.add_event("e", func)
         task.add_event("e", [first, second])

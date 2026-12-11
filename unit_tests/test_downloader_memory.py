@@ -19,8 +19,6 @@ import tempfile
 import time
 import unittest
 
-import psutil
-
 from unit_tests.support import DMRTestCase
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -229,11 +227,9 @@ class TestFFmpegRealSubprocessMemory(DMRTestCase):
         self.assertFalse(thread.is_alive(),
                          'EOF 后监控线程仍在运行（会持续自旋占用 CPU）')
 
-        proc = psutil.Process()
-        t0 = proc.cpu_times()
+        t0 = time.process_time()
         time.sleep(1.0)
-        t1 = proc.cpu_times()
-        cpu_used = (t1.user - t0.user) + (t1.system - t0.system)
+        cpu_used = time.process_time() - t0
         self.assertLess(cpu_used, 0.2,
                         f'空闲 1 秒消耗 {cpu_used:.3f} CPU 秒，疑似仍在自旋')
 

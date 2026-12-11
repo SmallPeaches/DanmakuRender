@@ -70,8 +70,8 @@
 
 | 组 | 内容 |
 |---|---|
-| 第 0 步 | 净化运行中状态：`RECORDING`→`INTERRUPTED`，`RENDERING`/`UPLOADING`→`RECORDED` |
-| A 组 | 磁盘校验：文件是否存在、中断产物处置、缺失标记 |
+| 第 0 步 | 净化运行中状态：`RECORDING`→`INTERRUPTED`，`RENDERING`（`DANMAKU_VIDEO`→`PLANNED`，其余→`RECORDED`），`UPLOADING`→`RECORDED`；保留 `ERROR` 态供后续重试 |
+| A 组 | 磁盘校验：文件是否存在、中断产物处置（默认不调 `ffprobe`，仅在 `min_valid_duration > 0` 时探测）、缺失标记 |
 | C 组 | 上传组提示（`sealed` / `expires_at`），不做自动删除 |
 | D 组 | 回收：`stale_after` 过期抛弃；**已结束且全部产物终态的场次 → 删除**（级联删产物） |
 
@@ -102,8 +102,7 @@
 - `rebuild_video_info()`：首选载荷；缺失或损坏时用**产物字段 + 场次记录**回退重建。
   `streamer` 必须还原为 `StreamerInfo` 而非 dict，否则下游属性访问失败。
 - `RecoveryManager.collect_resumable()`：挑出 `RECORDED` + `RENDERED`，累加 `attempts`。
-- `LiveEvents.resume_recovered()`：按**原场次**还原成 `state_dict` 分段（状态 `ready`）、
-  补做中间名改名，然后交给**既有的** `_check_for_upload` 走同一条链路。
+- `LiveEvents.resume_recovered()`：按**原场次**还原成 `state_dict` 分段、补做中间名改名，按配置派发 `auto_transcode` / `auto_render`（带弹幕文件检查），然后交给**既有的** `_check_for_upload`（或非上传时的 `_check_for_clean`）走同一条链路。
 
 **为什么复用 `_check_for_upload` 而不另写流程**：两条路径（正常录制 vs 恢复）各写一份
 渲染/上传/清理逻辑，行为迟早漂移。恢复只负责"把产物还原成正常状态"。
@@ -123,7 +122,7 @@
 **规则**（`is_recovered_file_usable`）：
 
 1. 文件名以 `[正在录制]` 开头 —— 分段式引擎写出中间名，说明确实开始录了；已改名的同样正常
-2. 文件大小 ≥ `recovery.min_valid_size_mb`（默认 **30MB**）—— 读一次 `stat` 即可
+2. 文件大小 ≥ `recovery.min_valid_size_mb`（默认 **50MB**）—— 读一次 `stat` 即可；`recovery.min_valid_duration` 默认改为 `0`（仅显式 `> 0` 时启用 `ffprobe` 校验，并过滤 `<= 0` 的 `-1` 哨兵返回值）
 
 **上传长度门槛同步改**（`liveevents._passes_length_gate`，实时与非实时共用）：
 时长已知按 `min_length`；时长**未知或为 0** 时改用文件大小判断 ——
@@ -193,9 +192,7 @@ else:
 
 结论：它只是命名空间仪式；而"同一件事三种写法 + 无统一自检"正是事故成因。
 
-**修法**：`engine._resolve_target()` 按确定顺序解析 ——
-`engine` → `replay/<name>`（**按前缀剥离**，不再 `split('/')[1]`）→ 插件名
-（**保留标识优先于同名任务**）→ **裸任务名** → unknown（error 日志带 `source`/`event`）。
+**最终修法**：完全移除 `replay/` 前缀（`engine.py`、`replaytask.py` 及 4 个下载器模块均改用裸 `taskname` 收发）；`engine._resolve_target()` 按 `engine` → 插件名（保留标识优先于同名任务）→ 裸任务名 → unknown 解析（任务名支持含 `/`；unknown error 日志带 `source`/`event`）。热更新创建/更新任务时同步通过 `_with_state_repo()` 注入 `state_repo`。
 
 ---
 
@@ -283,16 +280,14 @@ B站录制格式的 `.xml` 弹幕（可选依赖 `dmconvert`）。本程序自�
 
 ## 9. 测试基座
 
-`unit_tests/`，标准库 `unittest`，**零新增依赖**。目录名不用 `tests/` 是因为
-`.gitignore` 的 `/test**` 会忽略它。
+`unit_tests/`，标准库 `unittest`，**零新增依赖**（移除了 `test_downloader_memory.py` 的 `psutil` 依赖，改用 `time.process_time()`；测试基座默认设 `DMR_NO_AUTO_INSTALL=1`）。目录名不用 `tests/` 是因为 `.gitignore` 的 `/test**` 会忽略它。
 
 ```bash
 python -B -m unittest discover -s unit_tests -t .
 ```
 
 **约定**：`@unittest.expectedFailure` 用于**当前代码的已知缺陷** —— 用例断言的是
-"正确行为"，修复后会变成"意外成功"从而提醒移除标记。当前 5 个
-（B7.3 两例、B5 三例）。
+"正确行为"，修复后会变成"意外成功"从而提醒移除标记。此前记录的 5 个 `expectedFailure`（B7.3 两例、B5 三例）与 B7.1/B7.2 均已修复，当前全套 **515 个用例全部通过（0 个预期失败）**。
 
 **测试运行器**（均位于 `unit_tests/`）：
 
@@ -357,3 +352,19 @@ python -B -m unittest discover -s unit_tests -t .
 | 恢复重驱动 | 用日志里的真实中间名文件复刻 | 成功改名并派发上传 |
 | 恢复判定 | 复刻损坏文件场景（440MB / 10MB） | 大小达标正常派发；不足则标记 `skipped` 且不再重试 |
 | 消息路由 | 复刻 uploader 裸任务名回包 | 产物状态 `uploading → uploaded`（修复前消息被丢弃） |
+
+---
+
+## 12. 第一批工程隐患与安全/生命周期修复
+
+1. **事件生命周期、错误状态持久化与清理闭环**：
+   - `ArtifactState` 新增 `ERROR = "error"`（非终态、非不稳定态）；`LiveEvents` 注册并实现 `onRenderError`、`onUploadError`、`onCleanEnd`、`onCleanError`，失败同步写入 `state_repo` 的 `last_error` 与 `attempts`（保留内存 `wait` 里的 `request_id` 与 72 小时组超时窗口，供未来 WebUI 重试）。
+   - `_check_for_clean()` 默认扫描全部组，允许 `auto_upload=False` 清理 `'ready'` 产物，并避免删除下游仍处于 `'rendering'` 的 `src_video`/`src_video_pre`；`onLiveSegment`/`onLiveEnd`/`resume_recovered` 均在合适时机接入非上传自动清理；`_free_state_memory()` 允许 `'skipped'` 不阻塞组回收。
+   - `ReplayTask.add_event` 修复覆盖既有 handler 与 list 嵌套；`DMREngine.start()` 改为 `.items()` 迭代避免已注册插件时抛 `ValueError`。
+2. **启动对账与恢复规则统一（无 `ffprobe` 依赖 + 50MB 默认阈值）**：
+   - `RecoveryConfig`、`DMR/state/resume.py`、`DMR/Config/default.yml` 与 `configs/global.yml` 统一调整为 `min_valid_duration=0`、`min_valid_size_mb=50`；未显式配置 `min_valid_duration > 0` 时对账完全跳过 `ffprobe`，并过滤 `<= 0` 的 `-1` 哨兵返回值。
+3. **单点运行时修复与非交互工具检测**：
+   - `DanmakuDownloader` 统一抽离 `_compile_dm_filter` 修复 `dm_filter=None`/缺键引发 `UnboundLocalError`；`FFmpegDownloader` 修正分钟解析 `[1]` 并守护缺 `bitrate` 行；`StreamDownloadTask._parse_restart_interval` 支持三元列表/元组配置；`Cleaner._clean_subprocess` 修复多文件循环中覆盖 `dest` 模板变量。
+   - `DMR/utils/toolsmgr.py` 改用 `shutil.which` + `subprocess.run(..., timeout=5)`，在非交互或 `DMR_NO_AUTO_INSTALL` 环境下缺失 `ffmpeg`/`biliup` 时记录 `ERROR` 日志并 `return 1`（不再卡在 `input()` 或调用 `exit(0)`）；`DMR/utils/runcmd.py` 移除无业务调用方的 `run_and_capture_output(..., wait=False)` 死分支（消除测试期 `ResourceWarning`）。
+4. **WebUI 安全基线与路由配置防护**：
+   - 默认 `host` 在 `WebApi`、`default.yml`、`global.yml` 统一收紧为 `'127.0.0.1'`（保留原用户名/密码校验逻辑）；`WebApi._resolve_config_path()` 拦截配置文件增删改中的目录穿越、绝对/盘符路径与受保护文件（`global.yml`、`example-*.yml`）；`WebService.stop()` 删除不可达 `return` 并安全委托 `web_api.stop()`。

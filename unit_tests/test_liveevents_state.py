@@ -272,7 +272,7 @@ class TestUploadFlowSync(_SyncTestCase):
         request_id = messages[0].request_id
 
         from DMR.utils import PipeMessage
-        events.onUploadEnd(PipeMessage(source='uploader', target='replay/testtask',
+        events.onUploadEnd(PipeMessage(source='uploader', target='testtask',
                                        event='end', request_id=request_id,
                                        data={}))
 
@@ -301,13 +301,13 @@ class TestUploadFlowSync(_SyncTestCase):
         self.assertEqual(len(messages), 2)
 
         from DMR.utils import PipeMessage
-        events.onUploadEnd(PipeMessage(source='uploader', target='replay/testtask',
+        events.onUploadEnd(PipeMessage(source='uploader', target='testtask',
                                        event='end',
                                        request_id=messages[0].request_id, data={}))
         self.assertEqual(self.artifact("g1", ArtifactKind.SOURCE, 1).state,
                          ArtifactState.UPLOADING, "还有一个请求未结束")
 
-        events.onUploadEnd(PipeMessage(source='uploader', target='replay/testtask',
+        events.onUploadEnd(PipeMessage(source='uploader', target='testtask',
                                        event='end',
                                        request_id=messages[1].request_id, data={}))
         self.assertEqual(self.artifact("g1", ArtifactKind.SOURCE, 1).state,
@@ -327,7 +327,7 @@ class TestRenderAndCleanSync(_SyncTestCase):
 
         from DMR.utils import PipeMessage
         output = self.make_video(self.path("dm.mp4"))
-        events.onRenderEnd(PipeMessage(source='render', target='replay/testtask',
+        events.onRenderEnd(PipeMessage(source='render', target='testtask',
                                        event='end', request_id="req-1",
                                        data={'output': output}))
 
@@ -383,7 +383,7 @@ class TestLiveSegmentSync(_SyncTestCase):
 
         from DMR.utils import PipeMessage
         events.onLiveSegment(PipeMessage(source='downloader',
-                                        target='replay/testtask',
+                                        target='testtask',
                                         event='livesegment', msg='ok',
                                         dtype='VideoInfo', data=video))
 
@@ -391,6 +391,80 @@ class TestLiveSegmentSync(_SyncTestCase):
         self.assertIsNotNone(artifact)
         self.assertEqual(artifact.state, ArtifactState.RECORDED)
         self.assertEqual(artifact.path, self.path("seg1.flv"))
+
+
+class TestErrorStateSync(_SyncTestCase):
+    """渲染/上传/清理失败时向状态库写入 ``ERROR`` 与 ``last_error``，并支持重试恢复。"""
+
+    def test_render_error_and_retry_end_sync(self):
+        events = self.make_events(
+            common_event_args={"auto_render": True, "auto_upload": False,
+                               "auto_clean": False, "auto_transcode": False},
+            render_args={"dmrender": {"format": "mp4"}},
+        )
+        video = self.make_video(self.path("seg1.flv"), dm_file_id=self.path("seg1.ass"))
+        from DMR.utils import PipeMessage
+        msgs = events.onLiveSegment(PipeMessage(
+            source="downloader", target="testtask", event="livesegment",
+            msg="ok", dtype="VideoInfo", data=video))
+        req_id = msgs[0].request_id
+
+        events.onRenderError(PipeMessage(
+            source="render", target="testtask", event="error",
+            request_id=req_id, msg="渲染失败", data=RuntimeError("nvenc busy")))
+
+        failed = self.artifact("g1", ArtifactKind.DANMAKU_VIDEO, 1)
+        self.assertEqual(failed.state, ArtifactState.ERROR)
+        self.assertIn("nvenc busy", failed.last_error)
+        self.assertEqual(failed.attempts, 1)
+
+        dm_out = self.make_video(self.path("seg1_dm.mp4"))
+        events.onRenderEnd(PipeMessage(
+            source="render", target="testtask", event="end",
+            request_id=req_id, msg="done", data={"output": dm_out}))
+
+        recovered = self.artifact("g1", ArtifactKind.DANMAKU_VIDEO, 1)
+        self.assertEqual(recovered.state, ArtifactState.RENDERED)
+        self.assertEqual(recovered.path, self.path("seg1_dm.mp4"))
+
+    def test_upload_error_and_clean_error_sync(self):
+        events = self.make_events(
+            common_event_args={"auto_render": False, "auto_upload": True,
+                               "auto_clean": True, "auto_transcode": False},
+            upload_args={"src_video": [{
+                "engine": "biliwebapi", "target": "bilibili",
+                "account": "main", "realtime": True, "min_length": 10,
+            }]},
+            clean_args={"src_video": [{"method": "delete", "delay": 0}]},
+        )
+        state = self.blank_state()
+        state["src_video"].update({
+            "status": "ready", "file": self.make_video(self.path("seg1.flv")),
+        })
+        events.state_dict["g1"] = [state]
+        up_msgs = events._check_for_upload("g1")
+
+        from DMR.utils import PipeMessage
+        events.onUploadError(PipeMessage(
+            source="uploader", target="testtask", event="error",
+            request_id=up_msgs[0].request_id, msg="上传错误", data="412 blocked"))
+
+        art = self.artifact("g1", ArtifactKind.SOURCE, 1)
+        self.assertEqual(art.state, ArtifactState.ERROR)
+        self.assertIn("412 blocked", art.last_error)
+
+        clean_msgs = events.onUploadEnd(PipeMessage(
+            source="uploader", target="testtask", event="end",
+            request_id=up_msgs[0].request_id, msg="ok", data={}))
+        self.assertEqual(self.artifact("g1", ArtifactKind.SOURCE, 1).state,
+                         ArtifactState.CLEANED)
+
+        events.onCleanError(PipeMessage(
+            source="cleaner", target="testtask", event="error",
+            request_id=clean_msgs[0].request_id, msg="清理错误", data="disk readonly"))
+        art_err = self.artifact("g1", ArtifactKind.SOURCE, 1)
+        self.assertEqual(art_err.state, ArtifactState.ERROR)
+        self.assertIn("disk readonly", art_err.last_error)
 
 
 if __name__ == "__main__":

@@ -282,11 +282,11 @@ class TestResumePendingArtifacts(_WiringTestCase):
             )
         return Config(global_file)
 
-    def seed_artifact(self, taskname="test", *, state="recorded", size_mb=40,
+    def seed_artifact(self, taskname="test", *, state="recorded", size_mb=60,
                       **extra):
         """往状态库里塞一个"上次没做完"的产物，返回 (artifact, 文件路径)。
 
-        ``size_mb`` 默认 40MB：需高于 ``recovery.min_valid_size_mb``（默认 30MB），
+        ``size_mb`` 默认 60MB：需高于 ``recovery.min_valid_size_mb``（默认 50MB），
         否则会被判为"太小、不恢复"（判定规则见 ``is_recovered_file_usable``）。
         """
         from DMR.state import ArtifactKind, make_artifact_key

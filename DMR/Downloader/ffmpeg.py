@@ -201,18 +201,19 @@ class FFmpegDownloader():
                     if not self.download_stable:
                         if speed and speed < 2:
                             l = line.find('time=')
-                            r = line.find('bitrate') - 1
-                            if l > 0 and r > 0:
-                                downloaded_duration = line[l+5:r]
-                            try:
-                                h, m, s = int(downloaded_duration.split(':')[0]), int(downloaded_duration.split(':')[0]), float(downloaded_duration.split(':')[2])
-                                downloaded_duration_ms = h * 3600 + m * 60 + s
-                                time_error = downloaded_duration_ms - datetime.now().timestamp() + self.start_time + (speed - 1)
-                                self.stable_callback(time_error)
-                                self.download_stable = True
-                            except Exception as e:
-                                self.logger.debug(e)
-                                self.download_stable = False
+                            r = line.find('bitrate', l) - 1 if l >= 0 else -1
+                            if l >= 0 and r > l + 5:
+                                downloaded_duration = line[l+5:r].strip()
+                                try:
+                                    parts = downloaded_duration.split(':')
+                                    h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
+                                    downloaded_duration_ms = h * 3600 + m * 60 + s
+                                    time_error = downloaded_duration_ms - datetime.now().timestamp() + self.start_time + (speed - 1)
+                                    self.stable_callback(time_error)
+                                    self.download_stable = True
+                                except Exception as e:
+                                    self.logger.debug(e)
+                                    self.download_stable = False
 
         if 'Opening' in line:
             fname = line.split('\'')[1]

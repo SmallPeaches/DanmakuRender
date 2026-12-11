@@ -18,49 +18,42 @@ class ReplayTask():
         self.stoped = True
 
     def add_event(self, event, trigger):
-        if self._event_dict.get(event) != None:
-            self._event_dict[event].append(trigger)
-        self._event_dict[event] = [trigger]
+        triggers = list(trigger) if isinstance(trigger, (list, tuple, set)) else [trigger]
+        bucket = self._event_dict.setdefault(event, [])
+        for func in triggers:
+            if func not in bucket:
+                bucket.append(func)
 
     def _pipeSend(self, msg:PipeMessage):
-        if not msg.source.startswith('replay/'):
-            msg.source = 'replay/' + msg.source
         self.send_queue.put(msg)
+
+    def _dispatch_handlers(self, funcs, msg:PipeMessage, event:str):
+        for func in funcs:
+            ret_msgs = func(msg)
+            if not ret_msgs:
+                continue
+            elif isinstance(ret_msgs, list):
+                for return_msg in ret_msgs:
+                    self._pipeSend(return_msg)
+            elif isinstance(ret_msgs, PipeMessage):
+                self._pipeSend(ret_msgs)
+            else:
+                self.logger.error(f'Event:{event} return an unknown type of message.')
 
     def _pipeRecvMonitor(self):
         while self.stoped == False:
             msg:PipeMessage = self.recv_queue.get()
             try:
-                if msg.target.startswith('replay/') and msg.target.split('/')[1] == self.taskname:
+                if msg.target == self.taskname:
                     event = msg.source +'/'+ msg.event
                     funcs = self._event_dict.get(event) or self._event_dict.get(msg.event)
                     if isinstance(funcs, list):
-                        for func in funcs:
-                            ret_msgs = func(msg)
-                            if not ret_msgs:
-                                continue
-                            elif isinstance(ret_msgs, list):
-                                for return_msg in ret_msgs:
-                                    self._pipeSend(return_msg)
-                            elif isinstance(ret_msgs, PipeMessage):
-                                self._pipeSend(ret_msgs)
-                            else:
-                                self.logger.error(f'Event:{event} return an unknown type of message.')
+                        self._dispatch_handlers(funcs, msg, event)
                     else:
                         if self._event_dict.get('default') is None:
                             self.logger.info(f'Event:{event} is not registered at task:{self.taskname}.')
                         else:
-                            for func in self._event_dict['default']:
-                                ret_msgs = func(msg)
-                                if not ret_msgs:
-                                    continue
-                                elif isinstance(ret_msgs, list):
-                                    for return_msg in ret_msgs:
-                                        self._pipeSend(return_msg)
-                                elif isinstance(ret_msgs, PipeMessage):
-                                    self._pipeSend(ret_msgs)
-                                else:
-                                    self.logger.error(f'Event:{event} return an unknown type of message.')
+                            self._dispatch_handlers(self._event_dict['default'], msg, event)
                     
                     if msg.event == 'exit':
                         self.logger.debug(f'Task:{self.taskname} recieved exit message.')
@@ -79,7 +72,8 @@ class ReplayTask():
             if isinstance(trigger, (list, tuple, set)):
                 for func in trigger:
                     self.add_event(event, func)
-            self.add_event(event, trigger)
+            else:
+                self.add_event(event, trigger)
 
     def stop(self):
         self.stoped = True

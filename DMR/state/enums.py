@@ -75,6 +75,7 @@ class ArtifactState(StrEnum):
 
     # --- 需关注态 ---
     INTERRUPTED = "interrupted"
+    ERROR = "error"
 
 
 class UploadGroupState(StrEnum):

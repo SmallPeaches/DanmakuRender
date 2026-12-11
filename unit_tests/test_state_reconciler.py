@@ -84,7 +84,7 @@ class _RecoveryTestCase(DMRTestCase):
         return artifact
 
     #: 用例里用的小文件阈值：这些用例构造的是 10MB 文件并讨论"够不够大"，
-    #: 因此显式声明阈值，不依赖 ``min_valid_size_mb`` 的默认值（默认 30MB）——
+    #: 因此显式声明阈值，不依赖 ``min_valid_size_mb`` 的默认值（默认 50MB）——
     #: 否则调整默认值会连带改变这些用例的语义。
     SMALL_THRESHOLD_MB = 1.0
 
@@ -116,6 +116,29 @@ class TestStep0Sanitize(_RecoveryTestCase):
         self.manager().reconcile()
 
         self.assertEqual(self.repo.get_artifact("a1").state, ArtifactState.RECORDED)
+
+    def test_danmaku_rendering_becomes_planned(self):
+        """弹幕版在渲染中途崩溃，不能降级为 RECORDED（否则半成品会被上传）。"""
+        self.make_session()
+        partial = self.write("a_dm.mp4")
+        self.make_artifact(ArtifactState.RENDERING, kind=ArtifactKind.DANMAKU_VIDEO,
+                           path=partial)
+
+        self.manager().reconcile()
+
+        self.assertEqual(self.repo.get_artifact("a1").state, ArtifactState.PLANNED)
+
+    def test_error_state_survives_reconcile_when_file_exists(self):
+        """ERROR 态在文件仍存在时应保留（供 WebUI 查询重试），且阻止场次被过早回收。"""
+        self.make_session()
+        final = self.write("a.flv")
+        self.make_artifact(ArtifactState.ERROR, path=final)
+        self.repo.end_session("sess-1")
+
+        self.manager().reconcile()
+
+        self.assertEqual(self.repo.get_artifact("a1").state, ArtifactState.ERROR)
+        self.assertIsNotNone(self.repo.get_session("sess-1"))
 
     def test_uploading_becomes_recorded(self):
         """B站语义：单个文件传一半必须从 0 重传，所以回到 recorded。"""
@@ -158,11 +181,15 @@ class TestGroupADiskCheck(_RecoveryTestCase):
         self.assertEqual(report.needs_attention, 1)
 
     def test_a1_part_valid_promoted_when_keep(self):
+        """显式启用 min_valid_duration 时，转正会校验并回写探测到的时长。"""
         self.make_session()
         part = self.write("a.flv.part", size_mb=10)
         self.make_artifact(ArtifactState.RECORDING, part_path=part)
 
-        report = self.manager(on_interrupted_file=InterruptedFileAction.KEEP).reconcile()
+        report = self.manager(
+            on_interrupted_file=InterruptedFileAction.KEEP,
+            min_valid_duration=60.0,
+        ).reconcile()
 
         artifact = self.repo.get_artifact("a1")
         self.assertEqual(artifact.state, ArtifactState.RECORDED)
@@ -172,6 +199,29 @@ class TestGroupADiskCheck(_RecoveryTestCase):
         self.assertTrue(os.path.exists(self.path("a.flv")))
         self.assertEqual(artifact.size, 10 * MB)
         self.assertAlmostEqual(artifact.duration, 600.0)
+        self.assertEqual([a.reason for a in report.interrupted], ["promoted"])
+
+    def test_a1_part_promoted_without_probe_by_default(self):
+        """默认不依赖 ffprobe：仅凭文件大小即可转正，且不写入 -1 哨兵时长。"""
+        self.make_session()
+        part = self.write("a.flv.part", size_mb=10)
+        self.make_artifact(ArtifactState.RECORDING, part_path=part)
+
+        def _failing_probe(_path):
+            raise AssertionError("默认配置下不应调用 ffprobe")
+
+        config = RecoveryConfig(
+            on_interrupted_file=InterruptedFileAction.KEEP,
+            min_valid_size_mb=self.SMALL_THRESHOLD_MB,
+        )
+        report = RecoveryManager(
+            self.repo, config, probe=_failing_probe, now=lambda: self.now
+        ).reconcile()
+
+        artifact = self.repo.get_artifact("a1")
+        self.assertEqual(artifact.state, ArtifactState.RECORDED)
+        self.assertEqual(artifact.size, 10 * MB)
+        self.assertIsNone(artifact.duration)
         self.assertEqual([a.reason for a in report.interrupted], ["promoted"])
 
     def test_a1_part_valid_discarded_when_discard(self):
@@ -201,16 +251,20 @@ class TestGroupADiskCheck(_RecoveryTestCase):
         self.assertGreaterEqual(artifact.attempts, 1)
 
     def test_a2_part_unprobeable_is_invalid(self):
-        """时长探测失败视为校验不通过。"""
+        """显式启用时长校验时，时长探测失败或返回 -1 哨兵均视为校验不通过。"""
         self.make_session()
         part = self.write("a.flv.part")
         self.make_artifact(ArtifactState.RECORDING, part_path=part)
-        self.probe.duration = None
+        self.probe.duration = -1
 
-        self.manager(on_interrupted_file=InterruptedFileAction.KEEP).reconcile()
+        self.manager(
+            on_interrupted_file=InterruptedFileAction.KEEP,
+            min_valid_duration=60.0,
+        ).reconcile()
 
-        self.assertEqual(self.repo.get_artifact("a1").state,
-                         ArtifactState.INTERRUPTED)
+        artifact = self.repo.get_artifact("a1")
+        self.assertEqual(artifact.state, ArtifactState.INTERRUPTED)
+        self.assertIsNone(artifact.duration)
 
     def test_a2_part_too_short_always_discarded(self):
         self.make_session()
@@ -218,7 +272,10 @@ class TestGroupADiskCheck(_RecoveryTestCase):
         self.make_artifact(ArtifactState.RECORDING, part_path=part)
         self.probe.duration = 5.0                      # 低于 min_valid_duration
 
-        self.manager(on_interrupted_file=InterruptedFileAction.KEEP).reconcile()
+        self.manager(
+            on_interrupted_file=InterruptedFileAction.KEEP,
+            min_valid_duration=60.0,
+        ).reconcile()
 
         self.assertEqual(self.repo.get_artifact("a1").state,
                          ArtifactState.INTERRUPTED)
@@ -519,6 +576,8 @@ class TestRecoveryConfig(DMRTestCase):
     def test_defaults(self):
         config = RecoveryConfig()
         self.assertEqual(config.on_interrupted_file, InterruptedFileAction.ASK)
+        self.assertEqual(config.min_valid_duration, 0.0)
+        self.assertEqual(config.min_valid_size_mb, 50.0)
         self.assertEqual(config.stale_after, 7 * 24 * 3600)
 
     def test_from_mapping_reads_known_keys(self):

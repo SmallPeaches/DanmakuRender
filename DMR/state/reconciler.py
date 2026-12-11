@@ -38,7 +38,7 @@ import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from .enums import ArtifactState
+from .enums import ArtifactKind, ArtifactState
 from .repository import ArtifactRecord, SessionRecord, StateRepository
 
 logger = logging.getLogger(__name__)
@@ -167,8 +167,10 @@ class RecoveryConfig:
     """``configs/global.yml`` 的 ``recovery`` 段。"""
 
     on_interrupted_file: InterruptedFileAction = InterruptedFileAction.ASK
-    min_valid_duration: float = 60.0
-    #: 判定"正在录制文件是否可信"的**大小阈值**（MB，默认 30）。
+    #: 可选：转正所需的最低时长（秒）。默认 ``0`` 表示关闭时长校验、
+    #: 启动对账不依赖 ffprobe；仅在显式配置 ``> 0`` 时探测容器时长。
+    min_valid_duration: float = 0.0
+    #: 判定"正在录制文件是否可信"的**大小阈值**（MB，默认 50）。
     #:
     #: 用于两个必须一致的场合：
     #: 1. 启动对账时校验中断产物（``.part`` / 引擎直写最终名）够不够大；
@@ -177,7 +179,7 @@ class RecoveryConfig:
     #: 二者都在回答同一个问题——"这个录到一半的文件是否已录到实质内容"，
     #: 因此**共用这一项**（早期版本曾拆成两个名字，属于重复配置）。
     #: 判定**不依赖 ffprobe**：读一次 ``stat`` 即可，不需要解析容器。
-    min_valid_size_mb: float = 30.0
+    min_valid_size_mb: float = 50.0
     stale_after: int = 7 * 24 * 3600          # 7 天
     #: 重启后是否自动继续处理"已录制 / 已渲染但未完成"的产物。
     #: 关闭时只对账不重跑，适合想先人工核对再上传的场景。
@@ -345,11 +347,19 @@ class RecoveryManager:
             ArtifactState.UPLOADING: ArtifactState.RECORDED,
         }
         for artifact in self.repo.list_artifacts(states=list(transitions)):
-            target = transitions[artifact.state]
+            if (artifact.state is ArtifactState.RENDERING
+                    and artifact.kind is ArtifactKind.DANMAKU_VIDEO):
+                # 弹幕版没有"已录制"阶段：渲染中断时目标文件尚未完成或只有半成品，
+                # 退回 PLANNED，避免对账误报 MISSING 或把残缺视频当作成品上传。
+                target = ArtifactState.PLANNED
+                last_error = "进程退出时仍在渲染弹幕版"
+            else:
+                target = transitions[artifact.state]
+                last_error = (None if target is ArtifactState.RECORDED
+                              else "进程退出时仍在运行")
             self.repo.set_artifact_state(
                 artifact.artifact_id, target,
-                last_error=None if target is ArtifactState.RECORDED
-                else "进程退出时仍在运行",
+                last_error=last_error,
             )
             report.unstable.append(
                 UnstableAction(artifact.artifact_id, artifact.state, target)
@@ -403,8 +413,11 @@ class RecoveryManager:
         #    注意：只有**正式路径**上的文件才能这样直接恢复 —— 独立的 .part 即使
         #    能被解析，也仍然只是"可能没写完"的中间产物，必须按用户策略处置（见 ②）。
         if has_final and self._is_valid(artifact.path):
-            self.repo.set_artifact_path(artifact.artifact_id,
-                                        path=artifact.path, part_path=None)
+            size, duration = self._collect_media_info(artifact.path)
+            self.repo.set_artifact_path(
+                artifact.artifact_id, path=artifact.path, part_path=None,
+                size=size, duration=duration,
+            )
             self.repo.set_artifact_state(artifact.artifact_id,
                                          ArtifactState.RECORDED)
             report.interrupted.append(
@@ -488,7 +501,7 @@ class RecoveryManager:
                 return
             final_path = artifact.path or self._derive_final_path(part)
             if self._promote(part, final_path):
-                size, duration = self._probe_size_duration(final_path)
+                size, duration = self._collect_media_info(final_path)
                 self.repo.set_artifact_path(
                     artifact.artifact_id, path=final_path, part_path=None,
                     size=size, duration=duration,
@@ -572,8 +585,20 @@ class RecoveryManager:
     def _exists(path: str | None) -> bool:
         return bool(path) and os.path.exists(path)
 
+    def _collect_media_info(self, path: str | None):
+        """按配置收集 ``(size, duration)``：未启用时长校验时不调 ffprobe。"""
+        if self.config.min_valid_duration and self.config.min_valid_duration > 0:
+            return self._probe_size_duration(path)
+        if not self._exists(path):
+            return None, None
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = None
+        return size, None
+
     def _is_valid(self, path: str | None) -> bool:
-        """完整性校验：大小与时长都满足最低要求。"""
+        """完整性校验：默认仅校验大小（不依赖 ffprobe），开启时长阈值时才探测时长。"""
         if not self._exists(path):
             return False
         try:
@@ -583,14 +608,14 @@ class RecoveryManager:
         if self.config.min_valid_size_mb and \
                 size < self.config.min_valid_size_mb * 1024 * 1024:
             return False
-        _, duration = self._probe_size_duration(path)
-        if self.config.min_valid_duration and \
-                (duration is None or duration < self.config.min_valid_duration):
-            return False
+        if self.config.min_valid_duration and self.config.min_valid_duration > 0:
+            _, duration = self._probe_size_duration(path)
+            if duration is None or duration < self.config.min_valid_duration:
+                return False
         return True
 
     def _probe_size_duration(self, path: str | None):
-        """返回 ``(size, duration)``；探测失败时时长为 ``None``。"""
+        """返回 ``(size, duration)``；探测失败或非正值（如 ``-1`` 哨兵）时时长为 ``None``。"""
         if not self._exists(path):
             return None, None
         try:
@@ -604,7 +629,10 @@ class RecoveryManager:
         else:
             probe = self._probe
         try:
-            duration = float(probe(path))
+            raw_duration = probe(path)
+            duration = float(raw_duration) if raw_duration is not None else None
+            if duration is not None and duration <= 0:
+                duration = None
         except Exception:
             logger.debug("无法探测 %s 的时长。", path, exc_info=True)
             duration = None

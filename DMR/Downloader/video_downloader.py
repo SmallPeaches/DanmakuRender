@@ -42,7 +42,7 @@ class VideoDownloadTask():
     
     def _pipeSend(self, event, msg, target=None, dtype=None, data=None, **kwargs):
         if self.send_queue:
-            target = target if target else f'replay/{self.taskname}'
+            target = target if target else self.taskname
             msg = PipeMessage(
                 source='downloader',
                 target=target,
@@ -56,8 +56,8 @@ class VideoDownloadTask():
     
     def _segment_callback(self, file_info:VideoInfo):
         filepath = file_info.path
-        self._pipeSend(event='livesegment', msg=f'视频 {filepath} 录制完成.', target=f'replay/{self.taskname}', dtype='VideoInfo', data=file_info)
-        self._pipeSend(event='liveend', msg=f'视频 {filepath} 录制完成.', target=f'replay/{self.taskname}', dtype='str', data=file_info.group_id)
+        self._pipeSend(event='livesegment', msg=f'视频 {filepath} 录制完成.', target=self.taskname, dtype='VideoInfo', data=file_info)
+        self._pipeSend(event='liveend', msg=f'视频 {filepath} 录制完成.', target=self.taskname, dtype='str', data=file_info.group_id)
 
     def start_helper(self):
         if self.engine == 'yutto':
