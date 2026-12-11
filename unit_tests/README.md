@@ -61,12 +61,13 @@ unit_tests/
 ├── test_stream_downloader_onair.py  Onair 三态处理与引擎/空流兼容          (5)
 ├── test_runtime_fixes.py 单点运行时缺陷与非交互工具检测回归              (6)
 ├── test_webapi.py        WebUI 默认回环绑定与配置路径安全校验            (5)
+├── test_dmrender_resolution.py  渲染遇到中途换分辨率时的滤镜归一化（F7） (5)
 └── _mem_flood_child.py   子进程辅助脚本（非测试用例，仅供内存测试调用）
 ```
 
 测试文件命名跟随被测模块：`DMR/state/reconciler.py` → `test_state_reconciler.py`。
 
-合计 **515 个用例（全部通过，0 个预期失败）**，约 34 秒跑完。
+合计 **520 个用例（全部通过，0 个预期失败）**，约 34 秒跑完。
 
 ## 设计约定
 
