@@ -101,28 +101,47 @@ class DmRender(BaseRender):
         except OSError as e:
             self.logger.debug(f'清理临时弹幕文件 {path} 失败: {e}')
 
+    @staticmethod
+    def _align_even(value: float) -> int:
+        """向下对齐到不小于 2 的偶数，避免 yuv420p 编码器因奇数尺寸失败。"""
+        return max(2, int(value) & ~1)
+
+    def _resolve_norm_size(self, video: str):
+        """解析目标输出尺寸 ``(w, h)`` 或透传尺寸名；探测失败返回 ``None`` 放弃缩放。
+
+        - 显式 ``WxH``（或预设别名）不触发 ``FFprobe.get_resolution``；
+        - 未设置或缩放倍率时才探测首帧分辨率，失败时不设默认值，保证原视频正常输出。
+        """
+        if self.output_resize:
+            raw = str(self.output_resize).strip()
+            if 'x' in raw.lower():
+                try:
+                    w_s, h_s = raw.lower().split('x', 1)
+                    w, h = int(w_s), int(h_s)
+                    if w > 0 and h > 0:
+                        return (self._align_even(w), self._align_even(h)), None
+                except ValueError:
+                    pass
+                return None, raw
+            try:
+                scale = float(raw)
+            except ValueError:
+                return None, raw
+            src_w, src_h = FFprobe.get_resolution(video)
+            if not (src_w and src_h):
+                self.logger.warning(f'获取视频 {video} 分辨率失败, 将跳过缩放参数并按原分辨率渲染.')
+                return None, None
+            return (self._align_even(src_w * scale), self._align_even(src_h * scale)), None
+
+        src_w, src_h = FFprobe.get_resolution(video)
+        if not (src_w and src_h):
+            self.logger.warning(f'获取视频 {video} 分辨率失败, 将跳过尺寸归一化并按原视频直接渲染.')
+            return None, None
+        return (self._align_even(src_w), self._align_even(src_h)), None
+
     def render_helper(self, video: str, danmaku: str, output: str, to_stdout: bool = False, logfile=None):
         ffmpeg_args = [self.ffmpeg, '-y']
         ffmpeg_args += self.hwaccel_args
-
-        # 统一输出尺寸。B站 同一路直播流在二压前后可能切换分辨率
-        # （例如 2560x1440 -> 1920x1080），录出来的文件前后帧尺寸不一致；
-        # libass（subtitles 滤镜）遇到输入尺寸变化会触发 imgutils 断言，
-        # 直接导致渲染失败。这里在弹幕滤镜之前先把画面规整到固定尺寸，
-        # 保证 libass 始终收到同尺寸的帧。
-        src_w, src_h = FFprobe.get_resolution(video)
-        if not (src_w and src_h):
-            self.logger.warning(f'获取视频 {video} 分辨率失败, 将使用默认分辨率 1920x1080.')
-            src_w, src_h = 1920, 1080
-
-        if self.output_resize:
-            if 'x' in str(self.output_resize):
-                norm_w, norm_h = (int(x) for x in str(self.output_resize).lower().split('x'))
-            else:
-                scale = float(self.output_resize)
-                norm_w, norm_h = int(src_w*scale), int(src_h*scale)
-        else:
-            norm_w, norm_h = src_w, src_h
 
         if platform.system().lower() == 'windows':
             danmaku = danmaku.replace("\\", "/").replace(":/", "\\:/")
@@ -134,18 +153,35 @@ class DmRender(BaseRender):
             filter_str = replace_keywords(filter_str, {'danmaku': danmaku})
             # 自定义滤镜保持原有行为：尺寸交给 ffmpeg 的 -s / -noautoscale 处理
             if self.output_resize:
-                scale_args = ['-s', f'{norm_w}x{norm_h}']
+                norm_size, passthrough = self._resolve_norm_size(video)
+                if norm_size:
+                    scale_args = ['-s', f'{norm_size[0]}x{norm_size[1]}']
+                elif passthrough:
+                    scale_args = ['-s', passthrough]
+                else:
+                    scale_args = ['-noautoscale']
             else:
                 scale_args = ['-noautoscale']
         else:
             filter_name = '-vf'
-            filter_str = (
-                f'scale={norm_w}:{norm_h}:force_original_aspect_ratio=decrease,'
-                f'pad={norm_w}:{norm_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,'
-                f"subtitles=filename='{danmaku}'"
-            )
-            # 尺寸已经由滤镜保证，不再需要 -s / -noautoscale
-            scale_args = []
+            # 统一输出尺寸：B站同一路流在二压前后可能切换分辨率（如 2560x1440 -> 1920x1080），
+            # subtitles(libass) 遇到尺寸变化会触发 imgutils 断言失败；在滤镜前规整为固定尺寸，
+            # 若分辨率探测失败则放弃 scale/pad 参数，确保原视频正常渲染。
+            norm_size, passthrough = self._resolve_norm_size(video)
+            if norm_size:
+                norm_w, norm_h = norm_size
+                filter_str = (
+                    f'scale={norm_w}:{norm_h}:force_original_aspect_ratio=decrease,'
+                    f'pad={norm_w}:{norm_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,'
+                    f"subtitles=filename='{danmaku}'"
+                )
+                scale_args = []
+            elif passthrough:
+                filter_str = f"subtitles=filename='{danmaku}'"
+                scale_args = ['-s', passthrough]
+            else:
+                filter_str = f"subtitles=filename='{danmaku}'"
+                scale_args = ['-noautoscale']
         
         ffmpeg_args += [
             '-fflags', '+discardcorrupt+genpts',

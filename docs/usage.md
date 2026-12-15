@@ -599,9 +599,10 @@ render_args:
     # 高级渲染参数
     # 请确保你明白这些参数的含义后再修改
     advanced_render_args:
-      # 直接定义video filter，这里的{DANMAKU}代表弹幕文件路径
-      # 注意设置filter_complex之后将会禁用fps等其他有关filter的选项
-      filter_complex: subtitles=filename='{DANMAKU}'
+      # 自定义 video filter（留空 ~ 时使用内置默认滤镜，会自动统一分辨率防止中途切分辨率报错）
+      # 如需自定义滤镜可填如：subtitles=filename='{DANMAKU}'，这里的{DANMAKU}代表弹幕文件路径
+      # 注意设置filter_complex之后将会禁用内置分辨率归一化及fps等其他有关filter的选项
+      filter_complex: ~
     # XML 弹幕转换参数（仅当弹幕文件是 .xml 时需要）
     # 本程序自己录制的弹幕是 .ass，不走这里；外部来源的 XML 弹幕
     # （B站录播下载、DanmakuFactory 导出等）会先用这些参数转成 ASS 再渲染。
